@@ -23,40 +23,49 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate Gradle Project
-        id: project
+      - name: Find and Extract ZIP
         shell: bash
         run: |
-          echo "Searching for Gradle project..."
-          find . -maxdepth 5 \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -print
+          ZIP=$(find . -maxdepth 4 -type f -iname '*Terminal*Hub*3.0*.zip' | head -n 1)
 
-          PROJECT_DIR=$(find . -maxdepth 5 -type f -name settings.gradle.kts -o -name settings.gradle | head -n 1 | xargs -r dirname)
-
-          if [ -z "$PROJECT_DIR" ]; then
-            echo "ERROR: Gradle project not found."
+          if [ -z "$ZIP" ]; then
+            echo "No v3.0 source ZIP found."
+            echo "Repository files:"
+            find . -maxdepth 4 -type f | head -100
             exit 1
           fi
 
+          echo "Found: $ZIP"
+          mkdir -p extracted
+          unzip -oq "$ZIP" -d extracted
+
+      - name: Locate Gradle Project
+        run: |
+          PROJECT_FILE=$(find extracted -type f \( -name settings.gradle -o -name settings.gradle.kts \) | head -n 1)
+
+          if [ -z "$PROJECT_FILE" ]; then
+            echo "Gradle settings file not found."
+            find extracted -maxdepth 5 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$PROJECT_FILE")
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Found project: $PROJECT_DIR"
+          echo "Project found: $PROJECT_DIR"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
 
       - name: Build APK
-        shell: bash
         run: |
-          cd "$PROJECT_DIR"
-
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew --no-daemon :app:assembleDebug
-          else
-            echo "ERROR: gradlew missing. Add Gradle Wrapper to the project."
-            exit 1
-          fi
+          gradle --no-daemon -p "$PROJECT_DIR" :app:assembleDebug
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Terminal-Hub-v3.0-APK
-          path: "**/app/build/outputs/apk/debug/*.apk"
+          path: extracted/**/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 14

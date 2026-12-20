@@ -16,53 +16,59 @@ concurrency:
 
 jobs:
   build:
-    name: Build INFIN8 Termux APK
+    name: Extract Source and Build APK
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
     steps:
-      # 1. Download repository source
-      - name: Checkout source
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Install Java 21
       - name: Setup Java 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      # 3. Find actual Gradle project
-      - name: Detect Gradle project
-        id: project
+      # Extract the actual Android source ZIP
+      - name: Extract INFIN8 Termux source
+        id: source
         shell: bash
         run: |
           set -euo pipefail
 
-          echo "Repository location:"
-          pwd
+          ZIP="INFIN8-Termux-Workspace-Source.zip"
 
-          echo "Repository files:"
-          ls -la
-
-          WRAPPER="$(find . -maxdepth 7 -type f \
-            -name gradlew -print -quit)"
-
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::No gradlew found. This repository may not contain the Termux Android source."
-            find . -maxdepth 4 -type f | head -200
+          if [ ! -f "$ZIP" ]; then
+            echo "::error::Source ZIP not found: $ZIP"
+            ls -lah
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$WRAPPER")"
-          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
+          mkdir -p "$GITHUB_WORKSPACE/android-source"
+
+          unzip -q "$ZIP" -d "$GITHUB_WORKSPACE/android-source"
+
+          echo "Extracted source files:"
+          find android-source -maxdepth 3 -type f | head -100
+
+          WRAPPER="$(find android-source -type f \
+            -name gradlew -print -quit)"
+
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::gradlew not found inside source ZIP"
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$(realpath "$WRAPPER")")"
 
           echo "Project directory: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          test -f "$PROJECT_DIR/gradlew"
+          test -f "$PROJECT_DIR/settings.gradle" || \
+          test -f "$PROJECT_DIR/settings.gradle.kts"
 
-      # 4. Configure Android SDK
+      # Use preinstalled GitHub Android SDK
       - name: Configure Android SDK
         shell: bash
         run: |
@@ -70,10 +76,7 @@ jobs:
 
           SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
 
-          if [ ! -d "$SDK" ]; then
-            echo "::error::Android SDK not found: $SDK"
-            exit 1
-          fi
+          test -d "$SDK"
 
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
@@ -87,11 +90,9 @@ jobs:
           fi
 
           if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found"
+            echo "::error::Android sdkmanager not found"
             exit 1
           fi
-
-          echo "Using: $SDKMANAGER"
 
           yes | "$SDKMANAGER" \
             --sdk_root="$SDK" --licenses || true
@@ -102,39 +103,27 @@ jobs:
             "build-tools;36.0.0" \
             "ndk;29.0.14206865"
 
-          printf 'sdk.dir=%s\n' "$SDK" \
-            > "${{ steps.project.outputs.project_dir }}/local.properties"
-
           test -d "$SDK/platforms/android-36"
           test -d "$SDK/build-tools/36.0.0"
           test -d "$SDK/ndk/29.0.14206865"
 
-      # 5. Verify environment
-      - name: Verify build environment
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          java -version
-          adb version
-
-          test -x "$ANDROID_HOME/ndk/29.0.14206865/ndk-build"
-
-          echo "Android SDK verification successful"
-
-      # 6. Build custom ARM64 bootstrap
-      - name: Build INFIN8 bootstrap
-        shell: bash
+      - name: Configure Gradle local.properties
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
+          printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
+            > "$PROJECT_DIR/local.properties"
 
-          if [ ! -d "$PROJECT_DIR/app/src/main/cpp" ]; then
-            echo "::error::Termux native bootstrap directory not found."
-            echo "Expected: $PROJECT_DIR/app/src/main/cpp"
-            exit 1
-          fi
+          chmod +x "$PROJECT_DIR/gradlew"
+
+      # Build custom bootstrap for separate package ID
+      - name: Build INFIN8 ARM64 bootstrap
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
 
           git clone --depth 1 \
             https://github.com/termux/termux-packages.git \
@@ -145,7 +134,7 @@ jobs:
           if ! grep -q \
             '^TERMUX_APP__PACKAGE_NAME="com.termux"$' \
             scripts/properties.sh; then
-            echo "::error::Upstream package-name setting changed."
+            echo "::error::Upstream package setting changed"
             grep -n TERMUX_APP__PACKAGE_NAME scripts/properties.sh || true
             exit 1
           fi
@@ -160,42 +149,37 @@ jobs:
 
           test -s bootstrap-aarch64.zip
 
+          mkdir -p "$PROJECT_DIR/app/src/main/cpp"
+
           cp bootstrap-aarch64.zip \
             "$PROJECT_DIR/app/src/main/cpp/bootstrap-aarch64.zip"
 
-          echo "Custom bootstrap prepared"
-
-      # 7. Build APK
+      # Build Android application
       - name: Build INFIN8 APK
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
           cd "$PROJECT_DIR"
 
-          chmod +x gradlew
+          java -version
 
           ./gradlew \
             --no-daemon \
             --stacktrace \
             :app:assembleDebug
 
-      # 8. Verify APK
+      # Verify output
       - name: Verify APK
         env:
-          PROJECT_DIR: ${{ steps.project.outputs.project_dir }}
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
           APK_DIR="$PROJECT_DIR/app/build/outputs/apk"
-
-          if [ ! -d "$APK_DIR" ]; then
-            echo "::error::APK output directory not found"
-            exit 1
-          fi
 
           find "$APK_DIR" -type f -name "*.apk" -print
 
@@ -203,17 +187,17 @@ jobs:
             -name "*.apk" -print -quit)"
 
           if [ -z "$APK" ]; then
-            echo "::error::No APK generated"
+            echo "::error::APK was not generated"
             exit 1
           fi
 
           sha256sum "$APK"
 
-      # 9. Upload APK
+      # Upload final APK
       - name: Upload INFIN8 APK
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Termux-ARM64-APK
-          path: ${{ steps.project.outputs.project_dir }}/app/build/outputs/apk/**/*.apk
+          path: android-source/**/app/build/outputs/apk/**/*.apk
           if-no-files-found: error
           retention-days: 14

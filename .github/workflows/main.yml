@@ -30,37 +30,25 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Find Gradle Project and Build APK
-        shell: bash
+      - name: Extract Android Project ZIP
         run: |
-          SETTINGS_FILE=$(find . \
-            -type f \
-            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
-            -not -path "*/.git/*" \
-            -not -path "*/build/*" \
-            -print -quit)
+          unzip -q INFIN8-Terminal-Hub-v2.0-source.zip -d .
 
-          if [ -z "$SETTINGS_FILE" ]; then
-            echo "ERROR: Gradle settings file not found!"
-            echo "Repository files:"
-            find . -maxdepth 4 -type f | head -100
-            exit 1
-          fi
+      - name: Verify Project Structure
+        run: |
+          test -f INFIN8-Terminal-Hub/settings.gradle.kts
+          test -f INFIN8-Terminal-Hub/app/build.gradle.kts
+          echo "Project structure verified!"
 
-          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
-          echo "Gradle project found: $PROJECT_DIR"
+      - name: Build Debug APK
+        run: |
+          gradle --no-daemon \
+            -p INFIN8-Terminal-Hub \
+            :app:assembleDebug
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
-             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
-            echo "ERROR: app/build.gradle file not found!"
-            exit 1
-          fi
-
-          gradle --no-daemon -p "$PROJECT_DIR" :app:assembleDebug
-
-      - name: Upload Debug APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Terminal-Hub-Debug
-          path: '**/app/build/outputs/apk/debug/*.apk'
+          path: INFIN8-Terminal-Hub/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error

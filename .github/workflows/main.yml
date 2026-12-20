@@ -3,9 +3,7 @@ name: INFIN8 Terminal Hub Android Build
 
 on:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   workflow_dispatch:
 
 permissions:
@@ -13,32 +11,52 @@ permissions:
 
 jobs:
   build:
-    name: Build Android APK
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 17
+      - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+      - name: Locate Gradle Project
+        id: project
+        shell: bash
+        run: |
+          echo "Searching for Gradle project..."
+          find . -maxdepth 5 \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \) -print
 
-      - name: Grant Gradle Permission
-        run: chmod +x ./gradlew
+          PROJECT_DIR=$(find . -maxdepth 5 -type f -name settings.gradle.kts -o -name settings.gradle | head -n 1 | xargs -r dirname)
 
-      - name: Build Debug APK
-        run: ./gradlew --no-daemon :app:assembleDebug
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "ERROR: Gradle project not found."
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Found project: $PROJECT_DIR"
+
+      - name: Build APK
+        shell: bash
+        run: |
+          cd "$PROJECT_DIR"
+
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon :app:assembleDebug
+          else
+            echo "ERROR: gradlew missing. Add Gradle Wrapper to the project."
+            exit 1
+          fi
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Terminal-Hub-v3.0-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: "**/app/build/outputs/apk/debug/*.apk"
           if-no-files-found: error
           retention-days: 14

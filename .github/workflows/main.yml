@@ -1,0 +1,64 @@
+
+name: INFIN8 Terminal Hub Android Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+  pull_request:
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Build Debug APK
+        run: gradle --no-daemon :app:assembleDebug
+
+      - name: Build Release APK
+        run: gradle --no-daemon :app:assembleRelease
+
+      - name: Generate SHA256
+        run: |
+          cd app/build/outputs/apk
+          sha256sum debug/*.apk release/*.apk > SHA256SUMS.txt
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-Terminal-Hub-Debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-Terminal-Hub-Release
+          path: app/build/outputs/apk/release/*.apk
+
+      - name: Upload Checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-Terminal-Hub-SHA256
+          path: app/build/outputs/apk/SHA256SUMS.txt

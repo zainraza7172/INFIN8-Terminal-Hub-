@@ -48,7 +48,6 @@ jobs:
 
           if [ ! -f "$ZIP_FILE" ]; then
             echo "ERROR: $ZIP_FILE not found."
-            echo "Available ZIP files:"
             find . -maxdepth 3 -type f -iname "*.zip"
             exit 1
           fi
@@ -56,21 +55,15 @@ jobs:
           mkdir -p android-source
           unzip -q "$ZIP_FILE" -d android-source
 
-          echo "Extracted source:"
-          find android-source -maxdepth 3 -type f \
-            \( -name gradlew -o -name settings.gradle -o -name settings.gradle.kts \)
-
           GRADLEW="$(find android-source -type f -name gradlew -print -quit)"
 
           if [ -z "$GRADLEW" ]; then
-            echo "ERROR: gradlew not found in extracted source."
+            echo "ERROR: gradlew not found."
             find android-source -maxdepth 4 -type f | head -200
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$GRADLEW")"
-          PROJECT_DIR="$(realpath "$PROJECT_DIR")"
-
+          PROJECT_DIR="$(realpath "$(dirname "$GRADLEW")")"
           chmod +x "$PROJECT_DIR/gradlew"
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
@@ -86,7 +79,6 @@ jobs:
 
           if [ -z "$SDKMANAGER" ]; then
             echo "ERROR: sdkmanager not found."
-            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager
             exit 1
           fi
 
@@ -112,33 +104,23 @@ jobs:
             https://github.com/termux/termux-packages.git \
             termux-packages
 
-          echo "Repository commit:"
+          echo "Termux commit:"
           git -C termux-packages rev-parse --short HEAD
-
-          echo ""
-          echo "Checking required files..."
 
           for file in \
             scripts/run-docker.sh \
             scripts/build-bootstraps.sh \
             scripts/properties.sh
           do
-            if [ -f "termux-packages/$file" ]; then
-              echo "FOUND: $file"
-            else
-              echo "MISSING: $file"
+            if [ ! -f "termux-packages/$file" ]; then
+              echo "ERROR: Missing $file"
+              exit 1
             fi
+            echo "FOUND: $file"
           done
-
-          echo ""
-          echo "Searching toolchain scripts..."
 
           find termux-packages/scripts \
             -type f -iname '*toolchain*' -print
-
-          test -f termux-packages/scripts/run-docker.sh
-          test -f termux-packages/scripts/build-bootstraps.sh
-          test -f termux-packages/scripts/properties.sh
 
       - name: Configure INFIN8 package identity
         shell: bash
@@ -161,23 +143,21 @@ jobs:
               print("Package identity changed to com.infin8.termux")
           else:
               raise SystemExit(
-                  "ERROR: Could not find TERMUX_APP__PACKAGE_NAME. "
-                  "Inspect the current upstream properties.sh."
+                  "ERROR: Could not find TERMUX_APP__PACKAGE_NAME."
               )
           PY
 
-      - name: Apply safe bootstrap build compatibility patches
+      - name: Apply bootstrap compatibility patches
         shell: bash
         run: |
           set -euo pipefail
 
           python3 - <<'PY'
           from pathlib import Path
-          import re
 
           root = Path("termux-packages")
 
-          # 1. Disable AppArmor profile loading in GitHub Actions.
+          # Disable AppArmor profile loading in GitHub Actions.
           p = root / "scripts/run-docker.sh"
           s = p.read_text()
 
@@ -189,7 +169,7 @@ jobs:
               )
               p.write_text(s)
 
-          # 2. Protect against an empty built-packages directory.
+          # Guard potentially unsafe cleanup when path is empty.
           p = root / "scripts/build-bootstraps.sh"
           s = p.read_text()
 
@@ -215,27 +195,15 @@ jobs:
           if unsafe in s:
               s = s.replace(unsafe, safe, 1)
               p.write_text(s)
-              print("Protected bootstrap package cleanup.")
+              print("Protected bootstrap cleanup.")
           else:
-              print(
-                  "WARNING: Cleanup command not found exactly. "
-                  "Current script will be inspected."
-              )
+              print("Cleanup command not found exactly; no replacement made.")
 
-          # 3. Find the current NDK toolchain setup script.
-          candidates = list(
-              (root / "scripts/build/toolchain").glob(
-                  "termux_setup_toolchain_*.sh"
-              )
-          )
-
-          for toolchain in candidates:
-              print("Found toolchain script:", toolchain)
-
-          # No destructive toolchain replacement is performed here.
+          for toolchain in (root / "scripts/build/toolchain").glob(
+              "termux_setup_toolchain_*.sh"
+          ):
+              print("Toolchain:", toolchain)
           PY
-
-          echo "Checking shell syntax..."
 
           bash -n termux-packages/scripts/run-docker.sh
           bash -n termux-packages/scripts/build-bootstraps.sh
@@ -244,19 +212,76 @@ jobs:
       - name: Build Termux ARM64 bootstrap
         shell: bash
         working-directory: termux-packages
+        timeout-minutes: 240
         env:
           TERMUX_ARCH: aarch64
         run: |
           set -euo pipefail
 
-          echo "Starting Termux ARM64 bootstrap build..."
+          LOG_FILE="${RUNNER_TEMP}/termux-bootstrap-build.log"
+          STATUS_FILE="${RUNNER_TEMP}/termux-bootstrap-status"
+          rm -f "$STATUS_FILE"
+          : > "$LOG_FILE"
 
-          ./scripts/run-docker.sh \
-            ./scripts/build-bootstraps.sh \
-            -f \
-            --architectures aarch64
+          echo "Starting Termux ARM64 bootstrap."
+          echo "Target architecture: aarch64"
+          echo "Package: com.infin8.termux"
+          echo "Full compiler output is saved in a temporary log."
 
-          echo "Bootstrap build command completed."
+          # Run the build in the background and record its real exit code.
+          (
+            set +e
+            ./scripts/run-docker.sh \
+              ./scripts/build-bootstraps.sh \
+              -f \
+              --architectures aarch64 \
+              > "$LOG_FILE" 2>&1
+
+            RESULT=$?
+            echo "$RESULT" > "$STATUS_FILE"
+            exit "$RESULT"
+          ) &
+
+          BUILD_PID=$!
+          START_TIME=$SECONDS
+          LAST_REPORT=0
+
+          # Show a compact progress snapshot every two minutes.
+          while [ ! -f "$STATUS_FILE" ]; do
+            sleep 15
+
+            if [ -f "$STATUS_FILE" ]; then
+              break
+            fi
+
+            ELAPSED=$((SECONDS - START_TIME))
+
+            if (( ELAPSED - LAST_REPORT >= 120 )); then
+              echo "::group::Bootstrap progress — ${ELAPSED}s elapsed"
+              echo "Recent compiler output:"
+              tail -n 12 "$LOG_FILE" || true
+              echo "::endgroup::"
+              LAST_REPORT=$ELAPSED
+            fi
+          done
+
+          wait "$BUILD_PID" || true
+
+          BUILD_STATUS="$(cat "$STATUS_FILE")"
+          ELAPSED=$((SECONDS - START_TIME))
+
+          echo "Build finished after ${ELAPSED}s."
+          echo "Exit code: ${BUILD_STATUS}"
+
+          if [ "$BUILD_STATUS" -ne 0 ]; then
+            echo "::error::ARM64 bootstrap build failed."
+            echo "Last 160 log lines:"
+            tail -n 160 "$LOG_FILE" || true
+            exit "$BUILD_STATUS"
+          fi
+
+          echo "Bootstrap build completed successfully."
+          tail -n 40 "$LOG_FILE" || true
 
       - name: Verify and install bootstrap archive
         shell: bash
@@ -269,7 +294,6 @@ jobs:
 
           if [ ! -s "$BOOTSTRAP" ]; then
             echo "ERROR: ARM64 bootstrap archive not generated."
-            echo "Searching generated archives:"
             find termux-packages -type f -iname "*.zip"
             exit 1
           fi
@@ -285,6 +309,7 @@ jobs:
       - name: Build INFIN8 Android APK
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
+        timeout-minutes: 60
         run: |
           set -euo pipefail
 

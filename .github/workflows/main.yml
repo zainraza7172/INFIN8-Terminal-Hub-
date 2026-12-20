@@ -6,17 +6,16 @@ on:
   push:
     branches:
       - main
+    paths:
+      - ".github/workflows/main.yml"
+      - "*.zip"
 
 permissions:
   contents: read
 
-concurrency:
-  group: infin8-termux-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build:
-    name: Build INFIN8 Termux APK
+    name: Build Android ARM64 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 360
 
@@ -24,84 +23,83 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Java 21
+      - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      # Extract Android source
-      - name: Extract INFIN8 Termux source
+      - name: Locate and extract Android source
         id: source
         shell: bash
         run: |
           set -euo pipefail
 
-          ZIP="INFIN8-Termux-Workspace-Source.zip"
+          SOURCE_ZIP="INFIN8-Termux-Workspace-Source.zip"
 
-          test -f "$ZIP" || {
-            echo "::error::Source ZIP missing"
-            exit 1
-          }
-
-          mkdir -p android-source
-          unzip -q "$ZIP" -d android-source
-
-          WRAPPER="$(find android-source -type f \
-            -name gradlew -print -quit)"
-
-          if [ -z "$WRAPPER" ]; then
-            echo "::error::gradlew not found in source ZIP"
-            find android-source -maxdepth 4 -type f | head -100
+          if [ ! -f "$SOURCE_ZIP" ]; then
+            echo "ERROR: $SOURCE_ZIP not found."
+            echo "Available ZIP files:"
+            find . -maxdepth 2 -type f -name '*.zip'
             exit 1
           fi
 
-          PROJECT_DIR="$(dirname "$(realpath "$WRAPPER")")"
+          mkdir -p android-source
+          unzip -q "$SOURCE_ZIP" -d android-source
+
+          echo "Extracted source:"
+          find android-source -maxdepth 3 -name gradlew -type f
+
+          GRADLEW="$(find "$GITHUB_WORKSPACE/android-source" \
+            -type f -name gradlew -print -quit)"
+
+          if [ -z "$GRADLEW" ]; then
+            echo "ERROR: gradlew not found in source archive."
+            find android-source -maxdepth 3 -type f | head -200
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$GRADLEW")"
+          chmod +x "$GRADLEW"
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Gradle project: $PROJECT_DIR"
 
-          echo "Android project: $PROJECT_DIR"
-
-      # Android SDK
       - name: Configure Android SDK
         shell: bash
         run: |
           set -euo pipefail
 
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export ANDROID_HOME="/usr/local/lib/android/sdk"
+          export ANDROID_SDK_ROOT="$ANDROID_HOME"
 
-          test -d "$SDK"
-
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-
-          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            SDKMANAGER="$(find "$SDK/cmdline-tools" \
-              -type f -name sdkmanager -print -quit)"
-          fi
-
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::sdkmanager not found"
+          if [ ! -d "$ANDROID_HOME" ]; then
+            echo "ERROR: Android SDK not found at $ANDROID_HOME"
             exit 1
           fi
 
-          yes | "$SDKMANAGER" \
-            --sdk_root="$SDK" --licenses || true
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager -print -quit 2>/dev/null || true)"
 
-          "$SDKMANAGER" --sdk_root="$SDK" --install \
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found."
+            find "$ANDROID_HOME" -maxdepth 4 -type f -name sdkmanager
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+
+          "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0" \
             "ndk;29.0.14206865"
 
-          test -d "$SDK/platforms/android-36"
-          test -d "$SDK/build-tools/36.0.0"
-          test -d "$SDK/ndk/29.0.14206865"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
 
-      - name: Configure Gradle
+      - name: Configure Gradle SDK path
+        shell: bash
         env:
           PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
@@ -110,10 +108,9 @@ jobs:
           printf 'sdk.dir=%s\n' "$ANDROID_HOME" \
             > "$PROJECT_DIR/local.properties"
 
-          chmod +x "$PROJECT_DIR/gradlew"
+          cat "$PROJECT_DIR/local.properties"
 
-      # Bootstrap source
-      - name: Download Termux packages source
+      - name: Download Termux package build system
         shell: bash
         run: |
           set -euo pipefail
@@ -122,116 +119,194 @@ jobs:
             https://github.com/termux/termux-packages.git \
             termux-packages
 
-      # IMPORTANT: AppArmor and Docker compatibility fix
-      - name: Patch Docker AppArmor compatibility
+          test -f termux-packages/scripts/run-docker.sh
+          test -f termux-packages/scripts/build-bootstraps.sh
+          test -f termux-packages/scripts/properties.sh
+          test -f termux-packages/scripts/build/toolchain/termux_setup_toolchain_29.sh
+
+      - name: Apply safe Termux builder fixes
         shell: bash
-        working-directory: termux-packages
         run: |
           set -euo pipefail
 
-          python3 - <<'PY'
+          python3 <<'PY'
           from pathlib import Path
 
-          path = Path("scripts/run-docker.sh")
-          source = path.read_text()
+          root = Path("termux-packages")
 
-          old = (
-              'SEC_OPT=" --security-opt '
-              'seccomp=$REPOROOT/scripts/profile.json '
+          # 1. Disable AppArmor and FUSE Docker options.
+          docker_file = root / "scripts/run-docker.sh"
+          data = docker_file.read_text()
+
+          old_sec = (
+              'SEC_OPT=" --security-opt seccomp=$REPOROOT/scripts/profile.json '
               '--security-opt apparmor=_custom-termux-package-builder-$CONTAINER_NAME '
               '--cap-add CAP_SYS_ADMIN --device /dev/fuse"'
           )
 
-          new = (
-              'SEC_OPT=" --security-opt '
-              'seccomp=$REPOROOT/scripts/profile.json"'
+          new_sec = (
+              'SEC_OPT=" --security-opt seccomp=$REPOROOT/scripts/profile.json"'
           )
 
-          if old not in source:
-              raise SystemExit(
-                  "Expected Docker security configuration not found. "
-                  "Upstream script may have changed."
-              )
+          if old_sec not in data:
+              raise SystemExit("ERROR: Docker SEC_OPT pattern changed.")
 
-          source = source.replace(old, new, 1)
+          data = data.replace(old_sec, new_sec, 1)
 
           marker = "load_apparmor_profile() {"
+          if marker not in data:
+              raise SystemExit("ERROR: AppArmor function not found.")
 
-          if marker not in source:
-              raise SystemExit("AppArmor function not found")
-
-          source = source.replace(
+          data = data.replace(
               marker,
-              "# GitHub Actions AppArmor compatibility workaround.\n"
-              "APPARMOR_PARSER=\"\"\n"
+              '# CI workaround: do not load AppArmor profiles.\n'
+              'APPARMOR_PARSER=""\n\n'
               + marker,
               1
           )
 
-          path.write_text(source)
-          print("Docker AppArmor compatibility patch applied.")
-          PY
+          docker_file.write_text(data)
 
-          bash -n scripts/run-docker.sh
+          # 2. Set the fork's Android application package ID.
+          props = root / "scripts/properties.sh"
+          data = props.read_text()
 
-          grep -n 'SEC_OPT=' scripts/run-docker.sh
-          grep -n 'APPARMOR_PARSER=""' scripts/run-docker.sh
+          old_id = 'TERMUX_APP__PACKAGE_NAME="com.termux"'
+          new_id = 'TERMUX_APP__PACKAGE_NAME="com.infin8.termux"'
 
-      # Set custom app package name
-      - name: Configure INFIN8 package identity
-        working-directory: termux-packages
-        shell: bash
-        run: |
-          set -euo pipefail
+          if old_id not in data:
+              raise SystemExit("ERROR: Termux package ID setting not found.")
 
-          python3 - <<'PY'
-          from pathlib import Path
+          props.write_text(data.replace(old_id, new_id, 1))
 
-          path = Path("scripts/properties.sh")
-          source = path.read_text()
+          # 3. Avoid fuse-overlayfs; copy NDK toolchain directly.
+          toolchain = (
+              root / "scripts/build/toolchain/termux_setup_toolchain_29.sh"
+          )
+          data = toolchain.read_text()
 
-          old = 'TERMUX_APP__PACKAGE_NAME="com.termux"'
-          new = 'TERMUX_APP__PACKAGE_NAME="com.infin8.termux"'
+          old_block = '''if ! mountpoint -q "${TERMUX_STANDALONE_TOOLCHAIN}"; then
+          fuse-overlayfs \\
+            "${TERMUX_STANDALONE_TOOLCHAIN}" \\
+            -o lowerdir="${NDK}/toolchains/llvm/prebuilt/linux-x86_64" \\
+            -o upperdir="${TERMUX_STANDALONE_TOOLCHAIN}-upper" \\
+            -o workdir="${TERMUX_STANDALONE_TOOLCHAIN}-work"
+          fi'''
 
-          if old not in source:
+          new_block = '''# GitHub Actions workaround: avoid fuse-overlayfs.
+          if [ -z "${TERMUX_STANDALONE_TOOLCHAIN:-}" ]; then
+            echo "ERROR: TERMUX_STANDALONE_TOOLCHAIN is empty."
+            return 1
+          fi
+
+          if [ -z "${NDK:-}" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64" ]; then
+            echo "ERROR: Android NDK toolchain directory is missing."
+            return 1
+          fi
+
+          mkdir -p "$TERMUX_STANDALONE_TOOLCHAIN"
+
+          if [ ! -f "${TERMUX_STANDALONE_TOOLCHAIN}/.termux-standalone-toolchain" ]; then
+            cp -a "$NDK/toolchains/llvm/prebuilt/linux-x86_64/." \\
+              "$TERMUX_STANDALONE_TOOLCHAIN/"
+            cp -f "$NDK/source.properties" "$TERMUX_STANDALONE_TOOLCHAIN/"
+          fi'''
+
+          if old_block not in data:
               raise SystemExit(
-                  "Termux package identity setting not found."
+                  "ERROR: NDK overlay block changed; refusing unsafe patch."
               )
 
-          path.write_text(source.replace(old, new, 1))
-          print("INFIN8 package identity configured.")
+          toolchain.write_text(data.replace(old_block, new_block, 1))
+
+          # 4. Protect build-bootstraps.sh from an empty cleanup path.
+          bootstrap = root / "scripts/build-bootstraps.sh"
+          data = bootstrap.read_text()
+
+          old_cleanup = 'rm -f "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"/*'
+
+          new_cleanup = '''if [[ -n "${TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH:-}" ]]; then
+            case "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH" in
+              /data/data/.built-packages/*)
+                rm -f -- "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"/*
+                ;;
+              *)
+                echo "ERROR: Refusing unsafe built-packages cleanup path:"
+                echo "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"
+                return 1
+                ;;
+            esac
+          else
+            echo "WARNING: Built-packages cleanup path is empty; skipping cleanup."
+          fi'''
+
+          if old_cleanup not in data:
+              raise SystemExit(
+                  "ERROR: Bootstrap cleanup command changed; refusing patch."
+              )
+
+          bootstrap.write_text(data.replace(old_cleanup, new_cleanup, 1))
+
+          print("All four builder patches applied.")
           PY
 
-          grep -n 'TERMUX_APP__PACKAGE_NAME=' scripts/properties.sh
+          bash -n termux-packages/scripts/run-docker.sh
+          bash -n termux-packages/scripts/build-bootstraps.sh
+          bash -n termux-packages/scripts/build/toolchain/termux_setup_toolchain_29.sh
 
-      # Build ARM64 bootstrap
-      - name: Build INFIN8 ARM64 bootstrap
+          echo "Builder patch validation passed."
+
+      - name: Build ARM64 Termux bootstrap
         shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
 
           cd termux-packages
 
+          echo "Starting ARM64 bootstrap build..."
+
           ./scripts/run-docker.sh \
             ./scripts/build-bootstraps.sh \
-            -f --architectures aarch64
+            -f \
+            --architectures aarch64
 
-          test -s bootstrap-aarch64.zip
+          if [ ! -s bootstrap-aarch64.zip ]; then
+            echo "ERROR: ARM64 bootstrap archive was not generated."
+            exit 1
+          fi
 
-          mkdir -p "$PROJECT_DIR/app/src/main/cpp"
+          ls -lh bootstrap-aarch64.zip
 
-          cp bootstrap-aarch64.zip \
-            "$PROJECT_DIR/app/src/main/cpp/bootstrap-aarch64.zip"
-
-          echo "ARM64 bootstrap created successfully."
-
-      # Build APK
-      - name: Build INFIN8 Android APK
+      - name: Integrate bootstrap into Android app
+        shell: bash
         env:
           PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          set -euo pipefail
+
+          TARGET="$PROJECT_DIR/app/src/main/cpp"
+          SOURCE="termux-packages/bootstrap-aarch64.zip"
+
+          if [ ! -s "$SOURCE" ]; then
+            echo "ERROR: Bootstrap archive is missing."
+            exit 1
+          fi
+
+          if [ ! -d "$TARGET" ]; then
+            echo "ERROR: Native bootstrap directory not found:"
+            echo "$TARGET"
+            echo "Available native directories:"
+            find "$PROJECT_DIR/app/src/main" -maxdepth 4 -type d
+            exit 1
+          fi
+
+          cp "$SOURCE" "$TARGET/bootstrap-aarch64.zip"
+          ls -lh "$TARGET/bootstrap-aarch64.zip"
+
+      - name: Build INFIN8 Termux APK
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
 
@@ -242,38 +317,34 @@ jobs:
             --stacktrace \
             :app:assembleDebug
 
-      # Verify APK
       - name: Verify APK
+        id: apk
+        shell: bash
         env:
           PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
-        shell: bash
         run: |
           set -euo pipefail
 
-          APK_DIR="$PROJECT_DIR/app/build/outputs/apk"
+          APK="$(find "$PROJECT_DIR/app/build/outputs/apk" \
+            -type f -name '*.apk' -print -quit)"
 
-          if [ ! -d "$APK_DIR" ]; then
-            echo "::error::APK output directory missing"
+          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
+            echo "ERROR: APK not generated."
             exit 1
           fi
 
-          find "$APK_DIR" -type f -name "*.apk" -print
+          mkdir -p release
+          cp "$APK" release/INFIN8-Termux-ARM64-debug.apk
 
-          APK="$(find "$APK_DIR" -type f \
-            -name "*.apk" -print -quit)"
+          echo "APK_PATH=release/INFIN8-Termux-ARM64-debug.apk" \
+            >> "$GITHUB_ENV"
 
-          if [ -z "$APK" ]; then
-            echo "::error::No APK generated"
-            exit 1
-          fi
+          ls -lh release/
 
-          sha256sum "$APK"
-
-      # Upload APK
-      - name: Upload INFIN8 APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Termux-ARM64-APK
-          path: android-source/**/app/build/outputs/apk/**/*.apk
+          path: release/INFIN8-Termux-ARM64-debug.apk
           if-no-files-found: error
           retention-days: 14

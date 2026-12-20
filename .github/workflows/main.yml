@@ -110,7 +110,8 @@ jobs:
           for file in \
             scripts/run-docker.sh \
             scripts/build-bootstraps.sh \
-            scripts/properties.sh
+            scripts/properties.sh \
+            packages/coreutils/build.sh
           do
             if [ ! -f "termux-packages/$file" ]; then
               echo "ERROR: Missing $file"
@@ -147,7 +148,7 @@ jobs:
               )
           PY
 
-      - name: Apply bootstrap compatibility patches
+      - name: Apply bootstrap compatibility and download patches
         shell: bash
         run: |
           set -euo pipefail
@@ -157,7 +158,7 @@ jobs:
 
           root = Path("termux-packages")
 
-          # Disable AppArmor profile loading in GitHub Actions.
+          # 1. Disable AppArmor profile loading in GitHub Actions.
           p = root / "scripts/run-docker.sh"
           s = p.read_text()
 
@@ -168,8 +169,11 @@ jobs:
                   1
               )
               p.write_text(s)
+              print("AppArmor compatibility patch applied.")
+          else:
+              print("AppArmor compatibility setting already present.")
 
-          # Guard potentially unsafe cleanup when path is empty.
+          # 2. Guard potentially unsafe cleanup when path is empty.
           p = root / "scripts/build-bootstraps.sh"
           s = p.read_text()
 
@@ -199,15 +203,48 @@ jobs:
           else:
               print("Cleanup command not found exactly; no replacement made.")
 
+          # 3. Switch Coreutils source to official GNU FTP.
+          p = root / "packages/coreutils/build.sh"
+          s = p.read_text()
+
+          old_url = (
+              "https://mirrors.kernel.org/gnu/coreutils/"
+              "coreutils-${TERMUX_PKG_VERSION}.tar.xz"
+          )
+
+          new_url = (
+              "https://ftp.gnu.org/gnu/coreutils/"
+              "coreutils-${TERMUX_PKG_VERSION}.tar.xz"
+          )
+
+          if old_url in s:
+              s = s.replace(old_url, new_url, 1)
+              p.write_text(s)
+              print("Coreutils URL switched to official GNU FTP.")
+          elif new_url in s:
+              print("Coreutils already uses official GNU FTP.")
+          else:
+              raise SystemExit(
+                  "ERROR: Unexpected Coreutils source URL. "
+                  "No automatic replacement made."
+              )
+
+          assert new_url in p.read_text()
+
+          # 4. Report available toolchain scripts.
           for toolchain in (root / "scripts/build/toolchain").glob(
               "termux_setup_toolchain_*.sh"
           ):
               print("Toolchain:", toolchain)
           PY
 
+          echo "Checking shell syntax..."
+
           bash -n termux-packages/scripts/run-docker.sh
           bash -n termux-packages/scripts/build-bootstraps.sh
           bash -n termux-packages/scripts/properties.sh
+
+          echo "Compatibility patches checked."
 
       - name: Build Termux ARM64 bootstrap
         shell: bash
@@ -220,17 +257,18 @@ jobs:
 
           LOG_FILE="${RUNNER_TEMP}/termux-bootstrap-build.log"
           STATUS_FILE="${RUNNER_TEMP}/termux-bootstrap-status"
+
           rm -f "$STATUS_FILE"
           : > "$LOG_FILE"
 
-          echo "Starting Termux ARM64 bootstrap."
-          echo "Target architecture: aarch64"
+          echo "Starting INFIN8 Termux ARM64 bootstrap."
+          echo "Architecture: aarch64"
           echo "Package: com.infin8.termux"
-          echo "Full compiler output is saved in a temporary log."
+          echo "Coreutils source: official GNU FTP"
 
-          # Run the build in the background and record its real exit code.
           (
             set +e
+
             ./scripts/run-docker.sh \
               ./scripts/build-bootstraps.sh \
               -f \
@@ -246,7 +284,6 @@ jobs:
           START_TIME=$SECONDS
           LAST_REPORT=0
 
-          # Show a compact progress snapshot every two minutes.
           while [ ! -f "$STATUS_FILE" ]; do
             sleep 15
 
@@ -258,9 +295,10 @@ jobs:
 
             if (( ELAPSED - LAST_REPORT >= 120 )); then
               echo "::group::Bootstrap progress — ${ELAPSED}s elapsed"
-              echo "Recent compiler output:"
+              echo "Recent build output:"
               tail -n 12 "$LOG_FILE" || true
               echo "::endgroup::"
+
               LAST_REPORT=$ELAPSED
             fi
           done
@@ -270,8 +308,8 @@ jobs:
           BUILD_STATUS="$(cat "$STATUS_FILE")"
           ELAPSED=$((SECONDS - START_TIME))
 
-          echo "Build finished after ${ELAPSED}s."
-          echo "Exit code: ${BUILD_STATUS}"
+          echo "Build duration: ${ELAPSED}s"
+          echo "Build exit code: ${BUILD_STATUS}"
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
             echo "::error::ARM64 bootstrap build failed."

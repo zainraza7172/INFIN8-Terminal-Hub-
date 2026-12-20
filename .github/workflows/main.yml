@@ -38,7 +38,7 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Locate and extract Android source
+      - name: Extract Android source
         id: source
         shell: bash
         run: |
@@ -47,7 +47,7 @@ jobs:
           ZIP_FILE="INFIN8-Termux-Workspace-Source.zip"
 
           if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: $ZIP_FILE not found."
+            echo "ERROR: Source ZIP not found."
             find . -maxdepth 3 -type f -iname "*.zip"
             exit 1
           fi
@@ -59,7 +59,6 @@ jobs:
 
           if [ -z "$GRADLEW" ]; then
             echo "ERROR: gradlew not found."
-            find android-source -maxdepth 4 -type f | head -200
             exit 1
           fi
 
@@ -67,7 +66,7 @@ jobs:
           chmod +x "$PROJECT_DIR/gradlew"
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Android project: $PROJECT_DIR"
+          echo "Project directory: $PROJECT_DIR"
 
       - name: Install Android SDK components
         shell: bash
@@ -93,7 +92,7 @@ jobs:
           echo "sdk.dir=$ANDROID_HOME" \
             > "${{ steps.source.outputs.project_dir }}/local.properties"
 
-      - name: Clone official Termux packages
+      - name: Clone Termux packages
         shell: bash
         run: |
           set -euo pipefail
@@ -107,21 +106,9 @@ jobs:
           echo "Termux commit:"
           git -C termux-packages rev-parse --short HEAD
 
-          for file in \
-            scripts/run-docker.sh \
-            scripts/build-bootstraps.sh \
-            scripts/properties.sh \
-            packages/coreutils/build.sh
-          do
-            if [ ! -f "termux-packages/$file" ]; then
-              echo "ERROR: Missing $file"
-              exit 1
-            fi
-            echo "FOUND: $file"
-          done
-
-          find termux-packages/scripts \
-            -type f -iname '*toolchain*' -print
+          test -f termux-packages/scripts/properties.sh
+          test -f termux-packages/scripts/run-docker.sh
+          test -f termux-packages/scripts/build-bootstraps.sh
 
       - name: Configure INFIN8 package identity
         shell: bash
@@ -141,14 +128,14 @@ jobs:
               print("INFIN8 package identity already configured.")
           elif old in s:
               p.write_text(s.replace(old, new, 1))
-              print("Package identity changed to com.infin8.termux")
+              print("Package ID changed to com.infin8.termux.")
           else:
               raise SystemExit(
-                  "ERROR: Could not find TERMUX_APP__PACKAGE_NAME."
+                  "ERROR: Could not locate package name setting."
               )
           PY
 
-      - name: Apply bootstrap compatibility and download patches
+      - name: Apply compatibility and GNU mirror patches
         shell: bash
         run: |
           set -euo pipefail
@@ -158,22 +145,26 @@ jobs:
 
           root = Path("termux-packages")
 
-          # 1. Disable AppArmor profile loading in GitHub Actions.
+          # 1. AppArmor compatibility.
           p = root / "scripts/run-docker.sh"
           s = p.read_text()
 
           if "APPARMOR_PARSER=" not in s:
+              marker = "load_apparmor_profile()"
+
+              if marker not in s:
+                  raise SystemExit("ERROR: AppArmor function not found.")
+
               s = s.replace(
-                  "load_apparmor_profile()",
+                  marker,
                   'APPARMOR_PARSER=""\n\nload_apparmor_profile()',
                   1
               )
               p.write_text(s)
-              print("AppArmor compatibility patch applied.")
-          else:
-              print("AppArmor compatibility setting already present.")
 
-          # 2. Guard potentially unsafe cleanup when path is empty.
+          print("AppArmor compatibility checked.")
+
+          # 2. Protect bootstrap cleanup path.
           p = root / "scripts/build-bootstraps.sh"
           s = p.read_text()
 
@@ -192,50 +183,62 @@ jobs:
                 ;;
             esac
           else
-            echo "WARNING: Empty built-packages directory; skipping cleanup."
+            echo "WARNING: Empty cleanup path; skipping."
           fi
           '''.strip()
 
           if unsafe in s:
               s = s.replace(unsafe, safe, 1)
               p.write_text(s)
-              print("Protected bootstrap cleanup.")
+              print("Bootstrap cleanup protection applied.")
           else:
-              print("Cleanup command not found exactly; no replacement made.")
+              print("Cleanup command not found exactly; checking existing script.")
 
-          # 3. Switch Coreutils source to official GNU FTP.
-          p = root / "packages/coreutils/build.sh"
-          s = p.read_text()
+          # 3. Replace GNU kernel mirror URLs in package build scripts.
+          packages_dir = root / "packages"
 
-          old_url = (
-              "https://mirrors.kernel.org/gnu/coreutils/"
-              "coreutils-${TERMUX_PKG_VERSION}.tar.xz"
+          old_prefix = "https://mirrors.kernel.org/gnu/"
+          new_prefix = "https://ftp.gnu.org/gnu/"
+
+          changed_files = 0
+          changed_urls = 0
+
+          for p in packages_dir.rglob("build.sh"):
+              s = p.read_text()
+              count = s.count(old_prefix)
+
+              if count:
+                  s = s.replace(old_prefix, new_prefix)
+                  p.write_text(s)
+                  changed_files += 1
+                  changed_urls += count
+                  print(f"Patched: {p} ({count} URL(s))")
+
+          print(
+              f"GNU mirror patch complete: {changed_urls} URL(s), "
+              f"{changed_files} file(s)."
           )
 
-          new_url = (
-              "https://ftp.gnu.org/gnu/coreutils/"
-              "coreutils-${TERMUX_PKG_VERSION}.tar.xz"
-          )
+          # 4. Verify packages that failed previously.
+          for package in ("coreutils", "readline"):
+              p = packages_dir / package / "build.sh"
 
-          if old_url in s:
-              s = s.replace(old_url, new_url, 1)
-              p.write_text(s)
-              print("Coreutils URL switched to official GNU FTP.")
-          elif new_url in s:
-              print("Coreutils already uses official GNU FTP.")
-          else:
-              raise SystemExit(
-                  "ERROR: Unexpected Coreutils source URL. "
-                  "No automatic replacement made."
-              )
+              if not p.exists():
+                  raise SystemExit(f"ERROR: Missing {p}")
 
-          assert new_url in p.read_text()
+              content = p.read_text()
 
-          # 4. Report available toolchain scripts.
-          for toolchain in (root / "scripts/build/toolchain").glob(
-              "termux_setup_toolchain_*.sh"
-          ):
-              print("Toolchain:", toolchain)
+              if old_prefix in content:
+                  raise SystemExit(
+                      f"ERROR: Old GNU mirror remains in {p}"
+                  )
+
+              if new_prefix not in content:
+                  raise SystemExit(
+                      f"ERROR: Official GNU URL not found in {p}"
+                  )
+
+          print("Coreutils and Readline mirror checks passed.")
           PY
 
           echo "Checking shell syntax..."
@@ -244,7 +247,7 @@ jobs:
           bash -n termux-packages/scripts/build-bootstraps.sh
           bash -n termux-packages/scripts/properties.sh
 
-          echo "Compatibility patches checked."
+          echo "Patch validation completed."
 
       - name: Build Termux ARM64 bootstrap
         shell: bash
@@ -261,10 +264,7 @@ jobs:
           rm -f "$STATUS_FILE"
           : > "$LOG_FILE"
 
-          echo "Starting INFIN8 Termux ARM64 bootstrap."
-          echo "Architecture: aarch64"
-          echo "Package: com.infin8.termux"
-          echo "Coreutils source: official GNU FTP"
+          echo "Starting ARM64 bootstrap build..."
 
           (
             set +e
@@ -294,8 +294,7 @@ jobs:
             ELAPSED=$((SECONDS - START_TIME))
 
             if (( ELAPSED - LAST_REPORT >= 120 )); then
-              echo "::group::Bootstrap progress — ${ELAPSED}s elapsed"
-              echo "Recent build output:"
+              echo "::group::Bootstrap progress (${ELAPSED}s)"
               tail -n 12 "$LOG_FILE" || true
               echo "::endgroup::"
 
@@ -306,22 +305,19 @@ jobs:
           wait "$BUILD_PID" || true
 
           BUILD_STATUS="$(cat "$STATUS_FILE")"
-          ELAPSED=$((SECONDS - START_TIME))
 
-          echo "Build duration: ${ELAPSED}s"
-          echo "Build exit code: ${BUILD_STATUS}"
+          echo "Build exit code: $BUILD_STATUS"
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
-            echo "::error::ARM64 bootstrap build failed."
-            echo "Last 160 log lines:"
+            echo "::error::Bootstrap build failed."
             tail -n 160 "$LOG_FILE" || true
             exit "$BUILD_STATUS"
           fi
 
-          echo "Bootstrap build completed successfully."
+          echo "Bootstrap build successful."
           tail -n 40 "$LOG_FILE" || true
 
-      - name: Verify and install bootstrap archive
+      - name: Verify and copy ARM64 bootstrap
         shell: bash
         env:
           PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
@@ -331,7 +327,7 @@ jobs:
           BOOTSTRAP="termux-packages/bootstrap-aarch64.zip"
 
           if [ ! -s "$BOOTSTRAP" ]; then
-            echo "ERROR: ARM64 bootstrap archive not generated."
+            echo "ERROR: Bootstrap archive not generated."
             find termux-packages -type f -iname "*.zip"
             exit 1
           fi
@@ -341,7 +337,6 @@ jobs:
 
           cp "$BOOTSTRAP" "$DEST/bootstrap-aarch64.zip"
 
-          echo "Bootstrap archive installed:"
           ls -lh "$DEST/bootstrap-aarch64.zip"
 
       - name: Build INFIN8 Android APK
@@ -351,11 +346,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          ./gradlew --no-daemon --stacktrace \
-            :app:assembleDebug
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug
 
-      - name: Verify APK output
-        id: apk
+      - name: Verify APK
         working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
@@ -365,7 +358,7 @@ jobs:
             -maxdepth 1 -type f -name '*.apk' -print -quit)"
 
           if [ -z "$APK" ]; then
-            echo "ERROR: APK was not generated."
+            echo "ERROR: APK not generated."
             find app/build/outputs -type f 2>/dev/null || true
             exit 1
           fi
@@ -375,7 +368,6 @@ jobs:
           cp "$APK" \
             "${GITHUB_WORKSPACE}/release/INFIN8-Termux-ARM64-debug.apk"
 
-          echo "APK verified:"
           ls -lh "${GITHUB_WORKSPACE}/release/INFIN8-Termux-ARM64-debug.apk"
 
       - name: Upload INFIN8 Termux APK

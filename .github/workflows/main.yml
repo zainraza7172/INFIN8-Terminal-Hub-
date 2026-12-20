@@ -3,12 +3,8 @@ name: INFIN8 Terminal Hub Android Build
 
 on:
   push:
-    branches:
-      - main
-      - master
-
+    branches: [main, master]
   pull_request:
-
   workflow_dispatch:
 
 permissions:
@@ -34,31 +30,37 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Build Debug APK
-        run: gradle --no-daemon :app:assembleDebug
-
-      - name: Build Release APK
-        run: gradle --no-daemon :app:assembleRelease
-
-      - name: Generate SHA256
+      - name: Find Gradle Project and Build APK
+        shell: bash
         run: |
-          cd app/build/outputs/apk
-          sha256sum debug/*.apk release/*.apk > SHA256SUMS.txt
+          SETTINGS_FILE=$(find . \
+            -type f \
+            \( -name "settings.gradle" -o -name "settings.gradle.kts" \) \
+            -not -path "*/.git/*" \
+            -not -path "*/build/*" \
+            -print -quit)
+
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: Gradle settings file not found!"
+            echo "Repository files:"
+            find . -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE")
+          echo "Gradle project found: $PROJECT_DIR"
+
+          if [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ] && \
+             [ ! -f "$PROJECT_DIR/app/build.gradle" ]; then
+            echo "ERROR: app/build.gradle file not found!"
+            exit 1
+          fi
+
+          gradle --no-daemon -p "$PROJECT_DIR" :app:assembleDebug
 
       - name: Upload Debug APK
         uses: actions/upload-artifact@v4
         with:
           name: INFIN8-Terminal-Hub-Debug
-          path: app/build/outputs/apk/debug/*.apk
-
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: INFIN8-Terminal-Hub-Release
-          path: app/build/outputs/apk/release/*.apk
-
-      - name: Upload Checksums
-        uses: actions/upload-artifact@v4
-        with:
-          name: INFIN8-Terminal-Hub-SHA256
-          path: app/build/outputs/apk/SHA256SUMS.txt
+          path: '**/app/build/outputs/apk/debug/*.apk'
+          if-no-files-found: error

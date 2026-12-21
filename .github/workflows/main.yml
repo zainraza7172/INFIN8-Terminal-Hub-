@@ -146,7 +146,7 @@ jobs:
 
           echo "Writable bootstrap output directory ready."
 
-      - name: Apply compatibility and GNU mirror patches
+      - name: Apply compatibility and source mirror patches
         shell: bash
         run: |
           set -euo pipefail
@@ -155,6 +155,7 @@ jobs:
           from pathlib import Path
 
           root = Path("termux-packages")
+          packages_dir = root / "packages"
 
           # 1. AppArmor compatibility.
           p = root / "scripts/run-docker.sh"
@@ -249,8 +250,6 @@ jobs:
               )
 
           # 4. Replace GNU kernel mirror URLs.
-          packages_dir = root / "packages"
-
           old_prefix = "https://mirrors.kernel.org/gnu/"
           new_prefix = "https://ftp.gnu.org/gnu/"
 
@@ -271,7 +270,7 @@ jobs:
               f"across {changed_files} files."
           )
 
-          # 5. Verify previous failed packages.
+          # 5. Verify GNU mirror changes.
           for package in ("coreutils", "readline"):
               p = packages_dir / package / "build.sh"
 
@@ -286,6 +285,63 @@ jobs:
                   )
 
           print("Coreutils and Readline mirror checks passed.")
+
+          # 6. Fix dash source download.
+          # Use the upstream release archive instead of the failing
+          # git.kernel.org snapshot endpoint.
+          p = packages_dir / "dash" / "build.sh"
+
+          if not p.exists():
+              raise SystemExit("ERROR: dash/build.sh not found.")
+
+          s = p.read_text()
+
+          old_url = (
+              'TERMUX_PKG_SRCURL="https://git.kernel.org/pub/scm/'
+              'utils/dash/dash.git/snapshot/dash-${TERMUX_PKG_VERSION}.tar.gz"'
+          )
+
+          new_url = (
+              'TERMUX_PKG_SRCURL="https://gondor.apana.org.au/'
+              '~herbert/dash/files/dash-${TERMUX_PKG_VERSION}.tar.gz"'
+          )
+
+          old_hash = (
+              "TERMUX_PKG_SHA256="
+              "7cf031480d46e0dd45a42a7c951e482dc850ae63106dc39821350e133d9fe73e"
+          )
+
+          new_hash = (
+              "TERMUX_PKG_SHA256="
+              "26aac476f476cef391c600cb064417d82a5465d8fc7c4fd56158c276e86538c1"
+          )
+
+          if new_url in s and new_hash in s:
+              print("dash upstream release source already configured.")
+          else:
+              if old_url not in s:
+                  raise SystemExit(
+                      "ERROR: Unexpected dash source URL; refusing unsafe patch."
+                  )
+
+              if old_hash not in s:
+                  raise SystemExit(
+                      "ERROR: Unexpected dash checksum; refusing unsafe patch."
+                  )
+
+              s = s.replace(old_url, new_url, 1)
+              s = s.replace(old_hash, new_hash, 1)
+              p.write_text(s)
+
+              print("dash source URL and SHA-256 updated.")
+
+          # Verify dash patch.
+          s = p.read_text()
+
+          if new_url not in s or new_hash not in s:
+              raise SystemExit("ERROR: dash source verification failed.")
+
+          print("dash source verification passed.")
           PY
 
           echo "Checking shell syntax..."
@@ -294,7 +350,7 @@ jobs:
           bash -n termux-packages/scripts/build-bootstraps.sh
           bash -n termux-packages/scripts/properties.sh
 
-          echo "Compatibility patches validated."
+          echo "Compatibility and source patches validated."
 
       - name: Build Termux ARM64 bootstrap
         shell: bash

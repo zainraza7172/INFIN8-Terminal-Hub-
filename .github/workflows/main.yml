@@ -47,8 +47,8 @@ jobs:
           ZIP_FILE="INFIN8-Termux-Workspace-Source.zip"
 
           if [ ! -f "$ZIP_FILE" ]; then
-            echo "ERROR: Source ZIP not found."
-            find . -maxdepth 3 -type f -iname "*.zip"
+            echo "::error::Android source ZIP not found."
+            find . -maxdepth 4 -type f -iname "*.zip"
             exit 1
           fi
 
@@ -58,7 +58,8 @@ jobs:
           GRADLEW="$(find android-source -type f -name gradlew -print -quit)"
 
           if [ -z "$GRADLEW" ]; then
-            echo "ERROR: gradlew not found."
+            echo "::error::gradlew not found in source ZIP."
+            find android-source -maxdepth 4 -type f | head -200
             exit 1
           fi
 
@@ -66,7 +67,7 @@ jobs:
           chmod +x "$PROJECT_DIR/gradlew"
 
           echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Project directory: $PROJECT_DIR"
+          echo "Android project: $PROJECT_DIR"
 
       - name: Install Android SDK components
         shell: bash
@@ -77,7 +78,7 @@ jobs:
             -type f -name sdkmanager -print -quit 2>/dev/null || true)"
 
           if [ -z "$SDKMANAGER" ]; then
-            echo "ERROR: sdkmanager not found."
+            echo "::error::Android sdkmanager not found."
             exit 1
           fi
 
@@ -103,7 +104,7 @@ jobs:
             https://github.com/termux/termux-packages.git \
             termux-packages
 
-          echo "Termux commit:"
+          echo "Termux packages commit:"
           git -C termux-packages rev-parse --short HEAD
 
           test -f termux-packages/scripts/properties.sh
@@ -128,10 +129,10 @@ jobs:
               print("INFIN8 package identity already configured.")
           elif old in s:
               p.write_text(s.replace(old, new, 1))
-              print("Package ID changed to com.infin8.termux.")
+              print("Package ID set to com.infin8.termux.")
           else:
               raise SystemExit(
-                  "ERROR: Could not locate package name setting."
+                  "ERROR: Package identity setting not found."
               )
           PY
 
@@ -173,11 +174,11 @@ jobs:
           safe = r'''
           if [[ -n "${TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH:-}" ]]; then
             case "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH" in
-              /data/data/.built-packages/*)
+              /data/data/.built-packages|/data/data/.built-packages/*)
                 rm -f -- "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"/*
                 ;;
               *)
-                echo "ERROR: Refusing unsafe cleanup path:"
+                echo "ERROR: Refusing unexpected cleanup path:"
                 echo "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"
                 return 1
                 ;;
@@ -191,10 +192,57 @@ jobs:
               s = s.replace(unsafe, safe, 1)
               p.write_text(s)
               print("Bootstrap cleanup protection applied.")
-          else:
-              print("Cleanup command not found exactly; checking existing script.")
 
-          # 3. Replace GNU kernel mirror URLs in package build scripts.
+          # 3. Fix archive move permission failure.
+          p = root / "scripts/build-bootstraps.sh"
+          s = p.read_text()
+
+          old_move = (
+              '\tmv -f "${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip" '
+              '"$TERMUX_PACKAGES_DIRECTORY/"\n'
+              '\n'
+              '\techo "[*] Finished successfully (${1})."'
+          )
+
+          new_move = r'''
+          local archive="${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip"
+          local destination="$TERMUX_PACKAGES_DIRECTORY/bootstrap-${1}.zip"
+
+          if [ ! -s "$archive" ]; then
+              echo "[!] Bootstrap archive is missing or empty: $archive" >&2
+              return 1
+          fi
+
+          if ! mv -f "$archive" "$destination"; then
+              echo "[!] Normal archive move failed; trying sudo..." >&2
+
+              if ! sudo -n mv -f "$archive" "$destination"; then
+                  echo "[!] Could not move bootstrap archive into repository." >&2
+                  return 1
+              fi
+          fi
+
+          if [ ! -s "$destination" ]; then
+              echo "[!] Bootstrap archive destination is missing or empty." >&2
+              return 1
+          fi
+
+          echo "[*] Bootstrap archive saved: $destination"
+          echo "[*] Finished successfully (${1})."
+          '''.strip()
+
+          if old_move in s:
+              s = s.replace(old_move, new_move, 1)
+              p.write_text(s)
+              print("Bootstrap archive permission fallback installed.")
+          elif 'local archive="${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip"' in s:
+              print("Bootstrap archive permission fallback already installed.")
+          else:
+              raise SystemExit(
+                  "ERROR: Could not safely patch archive move command."
+              )
+
+          # 4. Replace GNU kernel mirror URLs.
           packages_dir = root / "packages"
 
           old_prefix = "https://mirrors.kernel.org/gnu/"
@@ -204,22 +252,20 @@ jobs:
           changed_urls = 0
 
           for p in packages_dir.rglob("build.sh"):
-              s = p.read_text()
-              count = s.count(old_prefix)
+              content = p.read_text()
+              count = content.count(old_prefix)
 
               if count:
-                  s = s.replace(old_prefix, new_prefix)
-                  p.write_text(s)
+                  p.write_text(content.replace(old_prefix, new_prefix))
                   changed_files += 1
                   changed_urls += count
-                  print(f"Patched: {p} ({count} URL(s))")
 
           print(
-              f"GNU mirror patch complete: {changed_urls} URL(s), "
-              f"{changed_files} file(s)."
+              f"GNU mirror patch: {changed_urls} URLs "
+              f"across {changed_files} files."
           )
 
-          # 4. Verify packages that failed previously.
+          # 5. Verify previous failed packages.
           for package in ("coreutils", "readline"):
               p = packages_dir / package / "build.sh"
 
@@ -228,14 +274,9 @@ jobs:
 
               content = p.read_text()
 
-              if old_prefix in content:
+              if old_prefix in content or new_prefix not in content:
                   raise SystemExit(
-                      f"ERROR: Old GNU mirror remains in {p}"
-                  )
-
-              if new_prefix not in content:
-                  raise SystemExit(
-                      f"ERROR: Official GNU URL not found in {p}"
+                      f"ERROR: GNU mirror verification failed for {package}."
                   )
 
           print("Coreutils and Readline mirror checks passed.")
@@ -247,7 +288,7 @@ jobs:
           bash -n termux-packages/scripts/build-bootstraps.sh
           bash -n termux-packages/scripts/properties.sh
 
-          echo "Patch validation completed."
+          echo "Compatibility patches validated."
 
       - name: Build Termux ARM64 bootstrap
         shell: bash
@@ -264,7 +305,7 @@ jobs:
           rm -f "$STATUS_FILE"
           : > "$LOG_FILE"
 
-          echo "Starting ARM64 bootstrap build..."
+          echo "Building INFIN8 Termux ARM64 bootstrap..."
 
           (
             set +e
@@ -297,7 +338,6 @@ jobs:
               echo "::group::Bootstrap progress (${ELAPSED}s)"
               tail -n 12 "$LOG_FILE" || true
               echo "::endgroup::"
-
               LAST_REPORT=$ELAPSED
             fi
           done
@@ -306,7 +346,7 @@ jobs:
 
           BUILD_STATUS="$(cat "$STATUS_FILE")"
 
-          echo "Build exit code: $BUILD_STATUS"
+          echo "Bootstrap build exit code: $BUILD_STATUS"
 
           if [ "$BUILD_STATUS" -ne 0 ]; then
             echo "::error::Bootstrap build failed."
@@ -314,7 +354,7 @@ jobs:
             exit "$BUILD_STATUS"
           fi
 
-          echo "Bootstrap build successful."
+          echo "Bootstrap command completed."
           tail -n 40 "$LOG_FILE" || true
 
       - name: Verify and copy ARM64 bootstrap
@@ -324,19 +364,35 @@ jobs:
         run: |
           set -euo pipefail
 
-          BOOTSTRAP="termux-packages/bootstrap-aarch64.zip"
+          BOOTSTRAP="$GITHUB_WORKSPACE/termux-packages/bootstrap-aarch64.zip"
+
+          echo "Checking bootstrap archive..."
 
           if [ ! -s "$BOOTSTRAP" ]; then
-            echo "ERROR: Bootstrap archive not generated."
-            find termux-packages -type f -iname "*.zip"
+            echo "::error::Bootstrap archive missing or empty."
+            echo "Searching workspace for generated archives..."
+
+            find "$GITHUB_WORKSPACE" \
+              -type f \
+              -name "bootstrap-*.zip" \
+              -ls || true
+
+            echo "Bootstrap build log:"
+            tail -n 160 "${RUNNER_TEMP}/termux-bootstrap-build.log" || true
+
             exit 1
           fi
+
+          echo "Validating ZIP archive..."
+
+          unzip -tq "$BOOTSTRAP"
 
           DEST="$PROJECT_DIR/app/src/main/cpp"
           mkdir -p "$DEST"
 
           cp "$BOOTSTRAP" "$DEST/bootstrap-aarch64.zip"
 
+          echo "Bootstrap installed:"
           ls -lh "$DEST/bootstrap-aarch64.zip"
 
       - name: Build INFIN8 Android APK
@@ -346,7 +402,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          ./gradlew --no-daemon --stacktrace \
+            :app:assembleDebug
 
       - name: Verify APK
         working-directory: ${{ steps.source.outputs.project_dir }}
@@ -358,17 +415,18 @@ jobs:
             -maxdepth 1 -type f -name '*.apk' -print -quit)"
 
           if [ -z "$APK" ]; then
-            echo "ERROR: APK not generated."
+            echo "::error::APK was not generated."
             find app/build/outputs -type f 2>/dev/null || true
             exit 1
           fi
 
-          mkdir -p "${GITHUB_WORKSPACE}/release"
+          mkdir -p "$GITHUB_WORKSPACE/release"
 
           cp "$APK" \
-            "${GITHUB_WORKSPACE}/release/INFIN8-Termux-ARM64-debug.apk"
+            "$GITHUB_WORKSPACE/release/INFIN8-Termux-ARM64-debug.apk"
 
-          ls -lh "${GITHUB_WORKSPACE}/release/INFIN8-Termux-ARM64-debug.apk"
+          echo "APK verified:"
+          ls -lh "$GITHUB_WORKSPACE/release/INFIN8-Termux-ARM64-debug.apk"
 
       - name: Upload INFIN8 Termux APK
         uses: actions/upload-artifact@v4

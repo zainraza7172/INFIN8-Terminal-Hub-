@@ -1,150 +1,285 @@
 name: Build INFIN8 Terminal Hub ARM64 APK
 
 on:
-workflow_dispatch:
-push:
-paths:
-- 'app/'
-- 'termux-shared/'
-- 'terminal-emulator/'
-- 'terminal-view/'
-- 'build.gradle'
-- 'settings.gradle'
-- 'gradle/**'
-- 'gradle.properties'
-- '.github/workflows/main.yml'
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'INFIN8-Terminal-Hub-Advanced-v0.118.2-source.zip'
+      - '.github/workflows/main.yml'
 
 permissions:
-contents: read
+  contents: read
 
 concurrency:
-group: infin8-terminal-hub-${{ github.ref }}
-cancel-in-progress: true
+  group: infin8-terminal-hub-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-build:
-name: Build Android ARM64 APK
-runs-on: ubuntu-24.04
-timeout-minutes: 90
+  build:
+    name: Build INFIN8 Terminal Hub
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
 
-steps:
-  - name: Checkout source
-    uses: actions/checkout@v4
+    steps:
+      # 1. Checkout repository
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Set up Java 21
-    uses: actions/setup-java@v4
-    with:
-      distribution: temurin
-      java-version: '21'
-      cache: gradle
+      # 2. Java setup
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
 
-  - name: Configure Android SDK
-    shell: bash
-    run: |
-      set -euo pipefail
+      # 3. Extract actual Android source archive
+      - name: Extract INFIN8 source
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          ARCHIVE="INFIN8-Terminal-Hub-Advanced-v0.118.2-source.zip"
 
-      if [ ! -d "$SDK" ]; then
-        echo "::error::Android SDK not found: $SDK"
-        exit 1
-      fi
+          if [ ! -s "$ARCHIVE" ]; then
+            echo "::error::Source archive not found: $ARCHIVE"
+            exit 1
+          fi
 
-      SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          mkdir -p "$GITHUB_WORKSPACE/source"
+          unzip -q "$ARCHIVE" -d "$GITHUB_WORKSPACE/source"
 
-      if [ -z "$SDKMANAGER" ]; then
-        echo "::error::sdkmanager not found"
-        exit 1
-      fi
+          echo "Extracted source files:"
+          find "$GITHUB_WORKSPACE/source" -maxdepth 3 -type f | head -80
 
-      chmod +x "$SDKMANAGER"
+          WRAPPER="$(find "$GITHUB_WORKSPACE/source" \
+            -type f -name gradlew -print -quit)"
 
-      echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-      echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-      echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-      echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::Gradle wrapper not found in source archive"
+            exit 1
+          fi
 
-      "$SDKMANAGER" --version
+          PROJECT_DIR="$(dirname "$WRAPPER")"
 
-  - name: Accept licenses and install Android components
-    shell: bash
-    run: |
-      set -euo pipefail
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "::error::Android app module not found: $PROJECT_DIR/app"
+            exit 1
+          fi
 
-      SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n 1)"
+          if [ ! -f "$PROJECT_DIR/settings.gradle" ] &&
+             [ ! -f "$PROJECT_DIR/settings.gradle.kts" ]; then
+            echo "::error::Gradle settings file missing"
+            exit 1
+          fi
 
-      "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses </dev/null || true
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
-        "platform-tools" \
-        "platforms;android-36" \
-        "build-tools;36.0.0" \
-        "ndk;29.0.14206865"
+          chmod +x "$WRAPPER"
 
-      test -d "$ANDROID_HOME/platforms/android-36"
+          echo "Android project detected: $PROJECT_DIR"
 
-  - name: Verify project configuration
-    shell: bash
-    run: |
-      set -euo pipefail
+      # 4. Configure Android SDK
+      - name: Configure Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      test -f settings.gradle
-      test -f gradlew
-      test -f app/build.gradle
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
 
-      chmod +x gradlew
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK not found: $SDK"
+            exit 1
+          fi
 
-      grep -F 'applicationId "com.infin8.termux"' app/build.gradle
+          SDKMANAGER="$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager -print | sort -V | tail -n 1)"
 
-      grep -F 'new String[]{"bash", "zsh", "fish", "sh"}' \
-        termux-shared/src/main/java/com/termux/shared/shell/command/environment/UnixShellEnvironment.java
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::Android sdkmanager not found"
+            exit 1
+          fi
 
-  - name: Download ARM64 bootstrap
-    shell: bash
-    run: |
-      set -euo pipefail
+          chmod +x "$SDKMANAGER"
 
-      URL='https://github.com/termux/termux-packages/releases/download/bootstrap-2026.02.12-r1%2Bapt.android-7/bootstrap-aarch64.zip'
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-      mkdir -p app/src/main/cpp
+          "$SDKMANAGER" --version
 
-      curl -fL --retry 3 "$URL" \
-        -o app/src/main/cpp/bootstrap-aarch64.zip
+      # 5. Install Android build components
+      - name: Install Android build components
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      unzip -tq app/src/main/cpp/bootstrap-aarch64.zip
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager -print | sort -V | tail -n 1)"
 
-  - name: Build ARM64 APK
-    shell: bash
-    env:
-      INFIN8_CUSTOM_BOOTSTRAP: '1'
-      INFIN8_BOOTSTRAP_ARCHS: aarch64
-      INFIN8_TARGET_ABI: arm64-v8a
-      TERMUX_PACKAGE_VARIANT: apt-android-7
-      TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: '1'
-    run: |
-      set -euo pipefail
+          set +o pipefail
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" --licenses
+          set -o pipefail
 
-      ./gradlew --no-daemon --stacktrace :app:assembleDebug
+          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865"
 
-  - name: Verify APK
-    shell: bash
-    run: |
-      set -euo pipefail
+          test -d "$ANDROID_HOME/platforms/android-36"
+          test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-      APK="$(find app/build/outputs/apk/debug -type f -name '*.apk' -print -quit)"
+      # 6. Verify application configuration
+      - name: Verify INFIN8 project configuration
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      if [ -z "$APK" ]; then
-        echo "::error::APK file was not generated"
-        exit 1
-      fi
+          cd "$PROJECT_DIR"
 
-      test -s "$APK"
-      echo "APK successfully generated: $APK"
+          test -f gradlew
+          test -d app
+          test -d app/src
 
-  - name: Upload APK artifact
-    uses: actions/upload-artifact@v4
-    with:
-      name: INFIN8-Terminal-Hub-ARM64-APK
-      path: app/build/outputs/apk/debug/*.apk
-      if-no-files-found: error
-      retention-days: 14
+          echo "Checking application package ID..."
+
+          if ! grep -R -q 'com.infin8.termux' app \
+            --include='*.gradle' \
+            --include='*.gradle.kts' \
+            --include='AndroidManifest.xml'; then
+            echo "::error::Expected package ID com.infin8.termux not found"
+            exit 1
+          fi
+
+          echo "Application configuration verified."
+
+      # 7. Build custom Termux bootstrap
+      - name: Build INFIN8 custom ARM64 bootstrap
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone --depth 1 \
+            https://github.com/termux/termux-packages.git \
+            "$GITHUB_WORKSPACE/termux-packages"
+
+          cd "$GITHUB_WORKSPACE/termux-packages"
+
+          PROPERTIES="scripts/properties.sh"
+
+          if ! grep -q 'TERMUX_APP__PACKAGE_NAME="com.termux"' "$PROPERTIES"; then
+            echo "::error::Expected Termux package name setting not found"
+            grep -n 'TERMUX_APP__PACKAGE_NAME' "$PROPERTIES" || true
+            exit 1
+          fi
+
+          sed -i \
+            's/TERMUX_APP__PACKAGE_NAME="com.termux"/TERMUX_APP__PACKAGE_NAME="com.infin8.termux"/' \
+            "$PROPERTIES"
+
+          grep -q \
+            'TERMUX_APP__PACKAGE_NAME="com.infin8.termux"' \
+            "$PROPERTIES"
+
+          ./scripts/run-docker.sh \
+            ./scripts/build-bootstraps.sh \
+            -f --architectures aarch64
+
+          BOOTSTRAP="$(find "$GITHUB_WORKSPACE/termux-packages" \
+            -type f -name bootstrap-aarch64.zip -print -quit)"
+
+          if [ -z "$BOOTSTRAP" ] || [ ! -s "$BOOTSTRAP" ]; then
+            echo "::error::Custom ARM64 bootstrap was not generated"
+            exit 1
+          fi
+
+          unzip -tq "$BOOTSTRAP"
+
+          mkdir -p "$PROJECT_DIR/app/src/main/cpp"
+
+          cp "$BOOTSTRAP" \
+            "$PROJECT_DIR/app/src/main/cpp/bootstrap-aarch64.zip"
+
+          echo "Custom INFIN8 bootstrap installed."
+
+      # 8. Verify shell fix
+      - name: Verify interactive shell configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SHELL_FILE="$(find "$PROJECT_DIR" \
+            -type f -name UnixShellEnvironment.java -print -quit)"
+
+          if [ -z "$SHELL_FILE" ]; then
+            echo "::error::UnixShellEnvironment.java not found"
+            exit 1
+          fi
+
+          if ! grep -Fq \
+            'new String[]{"bash", "zsh", "fish", "sh"}' \
+            "$SHELL_FILE"; then
+            echo "::error::Expected interactive shell fix is missing"
+            exit 1
+          fi
+
+          echo "Interactive shell selection fix verified."
+
+      # 9. Build APK
+      - name: Build INFIN8 ARM64 APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        env:
+          INFIN8_CUSTOM_BOOTSTRAP: '1'
+          INFIN8_BOOTSTRAP_ARCHS: aarch64
+          INFIN8_TARGET_ABI: arm64-v8a
+          TERMUX_PACKAGE_VARIANT: apt-android-7
+          TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: '1'
+        run: |
+          set -euo pipefail
+
+          chmod +x ./gradlew
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            :app:assembleDebug
+
+      # 10. Verify APK
+      - name: Verify generated APK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::APK output directory not found"
+            exit 1
+          fi
+
+          find "$APK_DIR" -type f -name '*.apk' -print
+
+          APK="$(find "$APK_DIR" \
+            -type f -name '*.apk' -print -quit)"
+
+          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
+            echo "::error::No valid APK was generated"
+            exit 1
+          fi
+
+          echo "APK verified: $APK"
+          sha256sum "$APK"
+
+      # 11. Upload APK
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: INFIN8-Terminal-Hub-ARM64-APK
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14

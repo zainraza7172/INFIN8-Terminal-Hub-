@@ -23,18 +23,15 @@ jobs:
     timeout-minutes: 360
 
     steps:
-      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Java setup
       - name: Set up Java 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '21'
 
-      # 3. Extract actual Android source archive
       - name: Extract INFIN8 source
         shell: bash
         run: |
@@ -50,21 +47,20 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/source"
           unzip -q "$ARCHIVE" -d "$GITHUB_WORKSPACE/source"
 
-          echo "Extracted source files:"
-          find "$GITHUB_WORKSPACE/source" -maxdepth 3 -type f | head -80
+          echo "Searching Android project..."
 
           WRAPPER="$(find "$GITHUB_WORKSPACE/source" \
             -type f -name gradlew -print -quit)"
 
           if [ -z "$WRAPPER" ]; then
-            echo "::error::Gradle wrapper not found in source archive"
+            echo "::error::Gradle wrapper not found"
             exit 1
           fi
 
           PROJECT_DIR="$(dirname "$WRAPPER")"
 
           if [ ! -d "$PROJECT_DIR/app" ]; then
-            echo "::error::Android app module not found: $PROJECT_DIR/app"
+            echo "::error::Android app module not found"
             exit 1
           fi
 
@@ -75,12 +71,10 @@ jobs:
           fi
 
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-
           chmod +x "$WRAPPER"
 
-          echo "Android project detected: $PROJECT_DIR"
+          echo "Project: $PROJECT_DIR"
 
-      # 4. Configure Android SDK
       - name: Configure Android SDK
         shell: bash
         run: |
@@ -101,30 +95,27 @@ jobs:
             exit 1
           fi
 
-          chmod +x "$SDKMANAGER"
-
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
           echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          "$SDKMANAGER" --version
+          echo "SDK manager found: $SDKMANAGER"
 
-      # 5. Install Android build components
+          # Do not chmod the runner-managed SDK file.
+          bash "$SDKMANAGER" --version
+
       - name: Install Android build components
         shell: bash
         run: |
           set -euo pipefail
 
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" \
-            -type f -name sdkmanager -print | sort -V | tail -n 1)"
-
+          # Accept Android SDK licenses without changing SDK permissions.
           set +o pipefail
-          yes | "$SDKMANAGER" \
-            --sdk_root="$ANDROID_HOME" --licenses
+          yes | bash "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
           set -o pipefail
 
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+          bash "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
             "platforms;android-36" \
             "build-tools;36.0.0" \
@@ -133,7 +124,8 @@ jobs:
           test -d "$ANDROID_HOME/platforms/android-36"
           test -d "$ANDROID_HOME/build-tools/36.0.0"
 
-      # 6. Verify application configuration
+          echo "Android SDK components installed."
+
       - name: Verify INFIN8 project configuration
         shell: bash
         run: |
@@ -145,19 +137,16 @@ jobs:
           test -d app
           test -d app/src
 
-          echo "Checking application package ID..."
-
           if ! grep -R -q 'com.infin8.termux' app \
             --include='*.gradle' \
             --include='*.gradle.kts' \
             --include='AndroidManifest.xml'; then
-            echo "::error::Expected package ID com.infin8.termux not found"
+            echo "::error::Package ID com.infin8.termux not found"
             exit 1
           fi
 
-          echo "Application configuration verified."
+          echo "Project configuration verified."
 
-      # 7. Build custom Termux bootstrap
       - name: Build INFIN8 custom ARM64 bootstrap
         shell: bash
         run: |
@@ -172,7 +161,7 @@ jobs:
           PROPERTIES="scripts/properties.sh"
 
           if ! grep -q 'TERMUX_APP__PACKAGE_NAME="com.termux"' "$PROPERTIES"; then
-            echo "::error::Expected Termux package name setting not found"
+            echo "::error::Termux package name setting not found"
             grep -n 'TERMUX_APP__PACKAGE_NAME' "$PROPERTIES" || true
             exit 1
           fi
@@ -193,7 +182,7 @@ jobs:
             -type f -name bootstrap-aarch64.zip -print -quit)"
 
           if [ -z "$BOOTSTRAP" ] || [ ! -s "$BOOTSTRAP" ]; then
-            echo "::error::Custom ARM64 bootstrap was not generated"
+            echo "::error::ARM64 bootstrap was not generated"
             exit 1
           fi
 
@@ -204,9 +193,8 @@ jobs:
           cp "$BOOTSTRAP" \
             "$PROJECT_DIR/app/src/main/cpp/bootstrap-aarch64.zip"
 
-          echo "Custom INFIN8 bootstrap installed."
+          echo "Custom ARM64 bootstrap prepared."
 
-      # 8. Verify shell fix
       - name: Verify interactive shell configuration
         shell: bash
         run: |
@@ -223,13 +211,12 @@ jobs:
           if ! grep -Fq \
             'new String[]{"bash", "zsh", "fish", "sh"}' \
             "$SHELL_FILE"; then
-            echo "::error::Expected interactive shell fix is missing"
+            echo "::error::Interactive shell fix not found"
             exit 1
           fi
 
-          echo "Interactive shell selection fix verified."
+          echo "Interactive shell configuration verified."
 
-      # 9. Build APK
       - name: Build INFIN8 ARM64 APK
         working-directory: ${{ env.PROJECT_DIR }}
         shell: bash
@@ -249,7 +236,6 @@ jobs:
             --stacktrace \
             :app:assembleDebug
 
-      # 10. Verify APK
       - name: Verify generated APK
         shell: bash
         run: |
@@ -268,14 +254,13 @@ jobs:
             -type f -name '*.apk' -print -quit)"
 
           if [ -z "$APK" ] || [ ! -s "$APK" ]; then
-            echo "::error::No valid APK was generated"
+            echo "::error::No valid APK generated"
             exit 1
           fi
 
           echo "APK verified: $APK"
           sha256sum "$APK"
 
-      # 11. Upload APK
       - name: Upload installable APK
         uses: actions/upload-artifact@v4
         with:

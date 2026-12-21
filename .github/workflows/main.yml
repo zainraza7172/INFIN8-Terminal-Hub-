@@ -59,6 +59,16 @@ jobs:
           cd ..
           echo "INFIN8_BOOTSTRAP_SHA256_AARCH64=$(sha256sum app/src/main/cpp/bootstrap-aarch64.zip | awk '{print $1}')" >> "$GITHUB_ENV"
 
+      - name: Verify terminal shell selection fix is present
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -F 'new String[]{"bash", "zsh", "fish", "sh"}' termux-shared/src/main/java/com/termux/shared/shell/command/environment/UnixShellEnvironment.java
+          if grep -F 'new String[]{"bash", "zsh", "fish", "login", "sh"}' termux-shared/src/main/java/com/termux/shared/shell/command/environment/UnixShellEnvironment.java; then
+            echo 'ERROR: old shell candidate list still selects login.' >&2
+            exit 1
+          fi
+
       - name: Build the arm64 INFIN8 Termux APK
         env:
           INFIN8_CUSTOM_BOOTSTRAP: '1'

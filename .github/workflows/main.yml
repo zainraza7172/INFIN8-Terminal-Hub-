@@ -136,6 +136,16 @@ jobs:
               )
           PY
 
+      - name: Prepare writable bootstrap output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p termux-packages/.ci-bootstrap-output
+          chmod 0777 termux-packages/.ci-bootstrap-output
+
+          echo "Writable bootstrap output directory ready."
+
       - name: Apply compatibility and GNU mirror patches
         shell: bash
         run: |
@@ -193,7 +203,7 @@ jobs:
               p.write_text(s)
               print("Bootstrap cleanup protection applied.")
 
-          # 3. Fix archive move permission failure.
+          # 3. Save bootstrap ZIP to writable staging folder.
           p = root / "scripts/build-bootstraps.sh"
           s = p.read_text()
 
@@ -206,7 +216,7 @@ jobs:
 
           new_move = r'''
           local archive="${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip"
-          local destination="$TERMUX_PACKAGES_DIRECTORY/bootstrap-${1}.zip"
+          local destination="$TERMUX_PACKAGES_DIRECTORY/.ci-bootstrap-output/bootstrap-${1}.zip"
 
           if [ ! -s "$archive" ]; then
               echo "[!] Bootstrap archive is missing or empty: $archive" >&2
@@ -214,12 +224,8 @@ jobs:
           fi
 
           if ! mv -f "$archive" "$destination"; then
-              echo "[!] Normal archive move failed; trying sudo..." >&2
-
-              if ! sudo -n mv -f "$archive" "$destination"; then
-                  echo "[!] Could not move bootstrap archive into repository." >&2
-                  return 1
-              fi
+              echo "[!] Could not move bootstrap archive to writable output." >&2
+              return 1
           fi
 
           if [ ! -s "$destination" ]; then
@@ -234,9 +240,9 @@ jobs:
           if old_move in s:
               s = s.replace(old_move, new_move, 1)
               p.write_text(s)
-              print("Bootstrap archive permission fallback installed.")
-          elif 'local archive="${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip"' in s:
-              print("Bootstrap archive permission fallback already installed.")
+              print("Writable bootstrap output patch installed.")
+          elif 'local destination="$TERMUX_PACKAGES_DIRECTORY/.ci-bootstrap-output/bootstrap-${1}.zip"' in s:
+              print("Writable bootstrap output patch already installed.")
           else:
               raise SystemExit(
                   "ERROR: Could not safely patch archive move command."
@@ -364,7 +370,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          BOOTSTRAP="$GITHUB_WORKSPACE/termux-packages/bootstrap-aarch64.zip"
+          BOOTSTRAP="$GITHUB_WORKSPACE/termux-packages/.ci-bootstrap-output/bootstrap-aarch64.zip"
 
           echo "Checking bootstrap archive..."
 

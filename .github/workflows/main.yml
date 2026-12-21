@@ -1,4 +1,3 @@
-
 name: Build INFIN8 Termux ARM64 APK
 
 on:
@@ -92,6 +91,56 @@ jobs:
             "ndk;29.0.14206865"
 
           echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
+
+      - name: Fix missing compileSdk configuration
+        working-directory: ${{ steps.source.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import sys
+
+          gradle_file = Path("app/build.gradle")
+
+          if not gradle_file.is_file():
+              print("ERROR: app/build.gradle not found.")
+              sys.exit(1)
+
+          content = gradle_file.read_text(encoding="utf-8")
+
+          if re.search(r'\bcompileSdk(?:Version)?\b', content):
+              print("compileSdk setting already exists.")
+          else:
+              match = re.search(r'(?m)^(\s*)android\s*\{', content)
+
+              if not match:
+                  print("ERROR: android { } block not found.")
+                  sys.exit(1)
+
+              indent = match.group(1) + "    "
+              insertion = f"\n{indent}compileSdk 36"
+
+              content = (
+                  content[:match.end()]
+                  + insertion
+                  + content[match.end():]
+              )
+
+              gradle_file.write_text(content, encoding="utf-8")
+              print("Added compileSdk 36 to app/build.gradle.")
+
+          print("\nUpdated Android configuration:")
+          lines = gradle_file.read_text(encoding="utf-8").splitlines()
+
+          for number, line in enumerate(lines, 1):
+              if "android {" in line:
+                  for item in lines[number - 1:number + 12]:
+                      print(item)
+                  break
+          PY
 
       - name: Download official prebuilt ARM64 bootstrap
         working-directory: ${{ steps.source.outputs.project_dir }}

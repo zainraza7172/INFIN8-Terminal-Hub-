@@ -7,11 +7,7 @@ on:
       - main
     paths:
       - ".github/workflows/main.yml"
-      - "app/**"
-      - "gradle/**"
-      - "*.gradle"
-      - "*.gradle.kts"
-      - "gradle.properties"
+      - "*.zip"
 
 permissions:
   contents: read
@@ -22,7 +18,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build Android ARM64 APK
+    name: Build INFIN8 Terminal Hub APK
     runs-on: ubuntu-24.04
     timeout-minutes: 120
 
@@ -38,57 +34,85 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
-      - name: Install Android build tools
+      - name: Install Android SDK components
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager "platform-tools" \
-                     "platforms;android-36" \
-                     "build-tools;36.0.0"
-          yes | sdkmanager --licenses >/dev/null || true
+
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
+
+          java -version
+          sdkmanager --list_installed
+
+      - name: Extract Android source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCHIVE="INFIN8-Terminal-Hub-Advanced-v0.118.2-source.zip"
+
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::Source archive not found: $ARCHIVE"
+            ls -lah
+            exit 1
+          fi
+
+          mkdir -p source
+          unzip -q "$ARCHIVE" -d source
+
+          WRAPPER="$(find source -type f -name gradlew -print -quit)"
+
+          if [ -z "$WRAPPER" ]; then
+            echo "::error::Gradle wrapper not found."
+            unzip -l "$ARCHIVE" | head -100
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$WRAPPER")"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+          chmod +x "$WRAPPER"
+
+          if [ ! -d "$PROJECT_DIR/app" ]; then
+            echo "::error::Android app module not found."
+            find source -maxdepth 5 -type d
+            exit 1
+          fi
+
+          echo "Project root: $PROJECT_DIR"
 
       - name: Inspect project
         shell: bash
         run: |
           set -euo pipefail
-          echo "Repository structure:"
-          ls -la
-          echo "Gradle wrapper:"
-          find . -maxdepth 3 -name gradlew -type f -print
+
+          echo "Gradle configuration:"
+          find "$PROJECT_DIR" -maxdepth 4 \
+            \( -name '*.gradle' -o -name '*.gradle.kts' \
+            -o -name 'gradle.properties' \) -type f
+
           echo "Bootstrap files:"
-          find . -maxdepth 5 -iname '*bootstrap*' -print | head -100
+          find "$PROJECT_DIR" -type f \
+            \( -iname '*bootstrap*' -o -iname '*aarch64*' \) \
+            -print | head -100
 
-      - name: Make Gradle wrapper executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          WRAPPER="$(find . -maxdepth 3 -name gradlew -type f | head -1)"
-          if [ -z "$WRAPPER" ]; then
-            echo "ERROR: gradlew not found"
-            exit 1
-          fi
-          chmod +x "$WRAPPER"
-          echo "GRADLE_WRAPPER=$WRAPPER" >> "$GITHUB_ENV"
-
-      - name: Validate project configuration
-        shell: bash
-        run: |
-          set -euo pipefail
-          test -d app || {
-            echo "ERROR: app directory not found"
-            exit 1
-          }
-          test -f "$GRADLE_WRAPPER" || {
-            echo "ERROR: Gradle wrapper missing"
-            exit 1
-          }
+          ls -lah "$PROJECT_DIR/app"
 
       - name: Build debug APK
         shell: bash
         run: |
           set -euo pipefail
-          "$GRADLE_WRAPPER" \
+          cd "$PROJECT_DIR"
+
+          ./gradlew \
             --no-daemon \
             --stacktrace \
             :app:assembleDebug
@@ -97,20 +121,29 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+
           mkdir -p release
-          find app/build/outputs/apk -type f -name '*.apk' -print
-          APK="$(find app/build/outputs/apk -type f -name '*.apk' | head -1)"
+
+          APK="$(find "$PROJECT_DIR" \
+            -type f \
+            -path '*/build/outputs/apk/*' \
+            -name '*.apk' -print -quit)"
+
           if [ -z "$APK" ]; then
-            echo "ERROR: No APK generated"
+            echo "::error::APK was not generated."
             exit 1
           fi
+
           cp "$APK" release/INFIN8-Terminal-Hub-debug.apk
+
           ls -lh release/
 
-      - name: Upload APK artifact
+          unzip -t release/INFIN8-Terminal-Hub-debug.apk | tail -2
+
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: INFIN8-Terminal-Hub-ARM64-APK
+          name: INFIN8-Terminal-Hub-APK
           path: release/INFIN8-Terminal-Hub-debug.apk
           if-no-files-found: error
           retention-days: 14

@@ -16,7 +16,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Locate Android project root (extracted directory or any valid ZIP)
+      - name: Locate Android project root (infin8-terminal-hub-android-project (2).zip)
         id: locate
         run: |
           set -euo pipefail

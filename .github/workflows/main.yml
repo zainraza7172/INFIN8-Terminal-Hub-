@@ -1,5 +1,5 @@
 
-name: Build INFIN8 Termux ARM64
+name: Build INFIN8 Termux ARM64 APK
 
 on:
   workflow_dispatch:
@@ -14,19 +14,19 @@ permissions:
   contents: read
 
 concurrency:
-  group: infin8-termux-build-${{ github.ref }}
+  group: infin8-termux-apk-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build:
     name: Build Android ARM64 APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 90
 
     env:
-      PROJECT_ARCH: aarch64
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      TERMUX_PACKAGE_VARIANT: apt-android-7
 
     steps:
       - name: Checkout INFIN8 repository
@@ -58,8 +58,7 @@ jobs:
           GRADLEW="$(find android-source -type f -name gradlew -print -quit)"
 
           if [ -z "$GRADLEW" ]; then
-            echo "::error::gradlew not found in source ZIP."
-            find android-source -maxdepth 4 -type f | head -200
+            echo "::error::gradlew not found."
             exit 1
           fi
 
@@ -71,6 +70,8 @@ jobs:
 
       - name: Install Android SDK components
         shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
         run: |
           set -euo pipefail
 
@@ -90,372 +91,32 @@ jobs:
             "build-tools;36.0.0" \
             "ndk;29.0.14206865"
 
-          echo "sdk.dir=$ANDROID_HOME" \
-            > "${{ steps.source.outputs.project_dir }}/local.properties"
+          echo "sdk.dir=$ANDROID_HOME" > "$PROJECT_DIR/local.properties"
 
-      - name: Clone Termux packages
+      - name: Download official prebuilt ARM64 bootstrap
+        working-directory: ${{ steps.source.outputs.project_dir }}
         shell: bash
         run: |
           set -euo pipefail
 
-          rm -rf termux-packages
-
-          git clone --depth 1 \
-            https://github.com/termux/termux-packages.git \
-            termux-packages
-
-          echo "Termux packages commit:"
-          git -C termux-packages rev-parse --short HEAD
-
-          test -f termux-packages/scripts/properties.sh
-          test -f termux-packages/scripts/run-docker.sh
-          test -f termux-packages/scripts/build-bootstraps.sh
-
-      - name: Configure INFIN8 package identity
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path("termux-packages/scripts/properties.sh")
-          s = p.read_text()
-
-          old = 'TERMUX_APP__PACKAGE_NAME="com.termux"'
-          new = 'TERMUX_APP__PACKAGE_NAME="com.infin8.termux"'
-
-          if new in s:
-              print("INFIN8 package identity already configured.")
-          elif old in s:
-              p.write_text(s.replace(old, new, 1))
-              print("Package ID set to com.infin8.termux.")
-          else:
-              raise SystemExit(
-                  "ERROR: Package identity setting not found."
-              )
-          PY
-
-      - name: Prepare writable bootstrap output
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          mkdir -p termux-packages/.ci-bootstrap-output
-          chmod 0777 termux-packages/.ci-bootstrap-output
-
-          echo "Writable bootstrap output directory ready."
-
-      - name: Apply compatibility and source mirror patches
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          root = Path("termux-packages")
-          packages_dir = root / "packages"
-
-          # 1. AppArmor compatibility.
-          p = root / "scripts/run-docker.sh"
-          s = p.read_text()
-
-          if "APPARMOR_PARSER=" not in s:
-              marker = "load_apparmor_profile()"
-
-              if marker not in s:
-                  raise SystemExit("ERROR: AppArmor function not found.")
-
-              s = s.replace(
-                  marker,
-                  'APPARMOR_PARSER=""\n\nload_apparmor_profile()',
-                  1
-              )
-              p.write_text(s)
-
-          print("AppArmor compatibility checked.")
-
-          # 2. Protect bootstrap cleanup path.
-          p = root / "scripts/build-bootstraps.sh"
-          s = p.read_text()
-
-          unsafe = 'rm -f "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"/*'
-
-          safe = r'''
-          if [[ -n "${TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH:-}" ]]; then
-            case "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH" in
-              /data/data/.built-packages|/data/data/.built-packages/*)
-                rm -f -- "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"/*
-                ;;
-              *)
-                echo "ERROR: Refusing unexpected cleanup path:"
-                echo "$TERMUX_BUILT_PACKAGES_DIRECTORY_FOR_ARCH"
-                return 1
-                ;;
-            esac
-          else
-            echo "WARNING: Empty cleanup path; skipping."
-          fi
-          '''.strip()
-
-          if unsafe in s:
-              s = s.replace(unsafe, safe, 1)
-              p.write_text(s)
-              print("Bootstrap cleanup protection applied.")
-
-          # 3. Save bootstrap ZIP to writable staging folder.
-          p = root / "scripts/build-bootstraps.sh"
-          s = p.read_text()
-
-          old_move = (
-              '\tmv -f "${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip" '
-              '"$TERMUX_PACKAGES_DIRECTORY/"\n'
-              '\n'
-              '\techo "[*] Finished successfully (${1})."'
-          )
-
-          new_move = r'''
-          local archive="${BOOTSTRAP_TMPDIR}/bootstrap-${1}.zip"
-          local destination="$TERMUX_PACKAGES_DIRECTORY/.ci-bootstrap-output/bootstrap-${1}.zip"
-
-          if [ ! -s "$archive" ]; then
-              echo "[!] Bootstrap archive is missing or empty: $archive" >&2
-              return 1
-          fi
-
-          if ! mv -f "$archive" "$destination"; then
-              echo "[!] Could not move bootstrap archive to writable output." >&2
-              return 1
-          fi
-
-          if [ ! -s "$destination" ]; then
-              echo "[!] Bootstrap archive destination is missing or empty." >&2
-              return 1
-          fi
-
-          echo "[*] Bootstrap archive saved: $destination"
-          echo "[*] Finished successfully (${1})."
-          '''.strip()
-
-          if old_move in s:
-              s = s.replace(old_move, new_move, 1)
-              p.write_text(s)
-              print("Writable bootstrap output patch installed.")
-          elif 'local destination="$TERMUX_PACKAGES_DIRECTORY/.ci-bootstrap-output/bootstrap-${1}.zip"' in s:
-              print("Writable bootstrap output patch already installed.")
-          else:
-              raise SystemExit(
-                  "ERROR: Could not safely patch archive move command."
-              )
-
-          # 4. Replace GNU kernel mirror URLs.
-          old_prefix = "https://mirrors.kernel.org/gnu/"
-          new_prefix = "https://ftp.gnu.org/gnu/"
-
-          changed_files = 0
-          changed_urls = 0
-
-          for p in packages_dir.rglob("build.sh"):
-              content = p.read_text()
-              count = content.count(old_prefix)
-
-              if count:
-                  p.write_text(content.replace(old_prefix, new_prefix))
-                  changed_files += 1
-                  changed_urls += count
-
-          print(
-              f"GNU mirror patch: {changed_urls} URLs "
-              f"across {changed_files} files."
-          )
-
-          # 5. Verify GNU mirror changes.
-          for package in ("coreutils", "readline"):
-              p = packages_dir / package / "build.sh"
-
-              if not p.exists():
-                  raise SystemExit(f"ERROR: Missing {p}")
-
-              content = p.read_text()
-
-              if old_prefix in content or new_prefix not in content:
-                  raise SystemExit(
-                      f"ERROR: GNU mirror verification failed for {package}."
-                  )
-
-          print("Coreutils and Readline mirror checks passed.")
-
-          # 6. Fix dash source download.
-          # Use the upstream release archive instead of the failing
-          # git.kernel.org snapshot endpoint.
-          p = packages_dir / "dash" / "build.sh"
-
-          if not p.exists():
-              raise SystemExit("ERROR: dash/build.sh not found.")
-
-          s = p.read_text()
-
-          old_url = (
-              'TERMUX_PKG_SRCURL="https://git.kernel.org/pub/scm/'
-              'utils/dash/dash.git/snapshot/dash-${TERMUX_PKG_VERSION}.tar.gz"'
-          )
-
-          new_url = (
-              'TERMUX_PKG_SRCURL="https://gondor.apana.org.au/'
-              '~herbert/dash/files/dash-${TERMUX_PKG_VERSION}.tar.gz"'
-          )
-
-          old_hash = (
-              "TERMUX_PKG_SHA256="
-              "7cf031480d46e0dd45a42a7c951e482dc850ae63106dc39821350e133d9fe73e"
-          )
-
-          new_hash = (
-              "TERMUX_PKG_SHA256="
-              "26aac476f476cef391c600cb064417d82a5465d8fc7c4fd56158c276e86538c1"
-          )
-
-          if new_url in s and new_hash in s:
-              print("dash upstream release source already configured.")
-          else:
-              if old_url not in s:
-                  raise SystemExit(
-                      "ERROR: Unexpected dash source URL; refusing unsafe patch."
-                  )
-
-              if old_hash not in s:
-                  raise SystemExit(
-                      "ERROR: Unexpected dash checksum; refusing unsafe patch."
-                  )
-
-              s = s.replace(old_url, new_url, 1)
-              s = s.replace(old_hash, new_hash, 1)
-              p.write_text(s)
-
-              print("dash source URL and SHA-256 updated.")
-
-          # Verify dash patch.
-          s = p.read_text()
-
-          if new_url not in s or new_hash not in s:
-              raise SystemExit("ERROR: dash source verification failed.")
-
-          print("dash source verification passed.")
-          PY
-
-          echo "Checking shell syntax..."
-
-          bash -n termux-packages/scripts/run-docker.sh
-          bash -n termux-packages/scripts/build-bootstraps.sh
-          bash -n termux-packages/scripts/properties.sh
-
-          echo "Compatibility and source patches validated."
-
-      - name: Build Termux ARM64 bootstrap
-        shell: bash
-        working-directory: termux-packages
-        timeout-minutes: 240
-        env:
-          TERMUX_ARCH: aarch64
-        run: |
-          set -euo pipefail
-
-          LOG_FILE="${RUNNER_TEMP}/termux-bootstrap-build.log"
-          STATUS_FILE="${RUNNER_TEMP}/termux-bootstrap-status"
-
-          rm -f "$STATUS_FILE"
-          : > "$LOG_FILE"
-
-          echo "Building INFIN8 Termux ARM64 bootstrap..."
-
-          (
-            set +e
-
-            ./scripts/run-docker.sh \
-              ./scripts/build-bootstraps.sh \
-              -f \
-              --architectures aarch64 \
-              > "$LOG_FILE" 2>&1
-
-            RESULT=$?
-            echo "$RESULT" > "$STATUS_FILE"
-            exit "$RESULT"
-          ) &
-
-          BUILD_PID=$!
-          START_TIME=$SECONDS
-          LAST_REPORT=0
-
-          while [ ! -f "$STATUS_FILE" ]; do
-            sleep 15
-
-            if [ -f "$STATUS_FILE" ]; then
-              break
-            fi
-
-            ELAPSED=$((SECONDS - START_TIME))
-
-            if (( ELAPSED - LAST_REPORT >= 120 )); then
-              echo "::group::Bootstrap progress (${ELAPSED}s)"
-              tail -n 12 "$LOG_FILE" || true
-              echo "::endgroup::"
-              LAST_REPORT=$ELAPSED
-            fi
-          done
-
-          wait "$BUILD_PID" || true
-
-          BUILD_STATUS="$(cat "$STATUS_FILE")"
-
-          echo "Bootstrap build exit code: $BUILD_STATUS"
-
-          if [ "$BUILD_STATUS" -ne 0 ]; then
-            echo "::error::Bootstrap build failed."
-            tail -n 160 "$LOG_FILE" || true
-            exit "$BUILD_STATUS"
-          fi
-
-          echo "Bootstrap command completed."
-          tail -n 40 "$LOG_FILE" || true
-
-      - name: Verify and copy ARM64 bootstrap
-        shell: bash
-        env:
-          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
-        run: |
-          set -euo pipefail
-
-          BOOTSTRAP="$GITHUB_WORKSPACE/termux-packages/.ci-bootstrap-output/bootstrap-aarch64.zip"
-
-          echo "Checking bootstrap archive..."
-
-          if [ ! -s "$BOOTSTRAP" ]; then
-            echo "::error::Bootstrap archive missing or empty."
-            echo "Searching workspace for generated archives..."
-
-            find "$GITHUB_WORKSPACE" \
-              -type f \
-              -name "bootstrap-*.zip" \
-              -ls || true
-
-            echo "Bootstrap build log:"
-            tail -n 160 "${RUNNER_TEMP}/termux-bootstrap-build.log" || true
-
-            exit 1
-          fi
-
-          echo "Validating ZIP archive..."
-
-          unzip -tq "$BOOTSTRAP"
-
-          DEST="$PROJECT_DIR/app/src/main/cpp"
+          DEST="app/src/main/cpp"
           mkdir -p "$DEST"
 
-          cp "$BOOTSTRAP" "$DEST/bootstrap-aarch64.zip"
+          URL="https://github.com/termux/termux-packages/releases/download/bootstrap-2026.02.12-r1%2Bapt.android-7/bootstrap-aarch64.zip"
+          FILE="$DEST/bootstrap-aarch64.zip"
+          EXPECTED="ea2aeba8819e517db711f8c32369e89e7c52cee73e07930ff91185e1ab93f4f3"
 
-          echo "Bootstrap installed:"
-          ls -lh "$DEST/bootstrap-aarch64.zip"
+          echo "Downloading official prebuilt ARM64 bootstrap..."
+
+          curl --fail --location --retry 5 --retry-all-errors \
+            --connect-timeout 30 --max-time 600 \
+            "$URL" -o "$FILE"
+
+          echo "$EXPECTED  $FILE" | sha256sum --check
+          unzip -tq "$FILE"
+
+          echo "Prebuilt bootstrap ready:"
+          ls -lh "$FILE"
 
       - name: Build INFIN8 Android APK
         working-directory: ${{ steps.source.outputs.project_dir }}
@@ -464,8 +125,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          ./gradlew --no-daemon --stacktrace \
-            :app:assembleDebug
+          echo "Building APK directly; source bootstrap compilation is skipped."
+
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug
 
       - name: Verify APK
         working-directory: ${{ steps.source.outputs.project_dir }}

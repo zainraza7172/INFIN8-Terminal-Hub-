@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCHIVE="infin8-terminal-hub.zip"
+          ARCHIVE="infin8-terminal-hub-android-project (2).zip"
 
           if [ ! -f "$ARCHIVE" ]; then
             echo "::error::Source archive not found: $ARCHIVE"
